@@ -628,6 +628,28 @@ describe("exact worker processor", () => {
 		expect(rateLimitErrorMock).not.toHaveBeenCalled();
 	});
 
+	it("does not treat a URL containing '429' / 'ratelimit' as a rate limit when the failure is something else", async () => {
+		const directClient: ArchiveDirectClient = {
+			fetchAtRequestedTime: jest.fn(async () => ({
+				outcome: "fallback" as const,
+				reason: "ETIMEDOUT",
+			})),
+			fetchAtResolvedTime: jest.fn(),
+		};
+		startArchiveWorkers(baseOpts({ directClient }));
+		const worker = findWorker(QUEUE_EXACT);
+		await expect(
+			worker.processor(
+				makeJob("j-url-429", {
+					url: "https://example.com/page429/ratelimit",
+					time: "20200101000000",
+				}),
+			),
+		).rejects.toThrow(/ETIMEDOUT/);
+		expect(worker.rateLimit).not.toHaveBeenCalled();
+		expect(rateLimitErrorMock).not.toHaveBeenCalled();
+	});
+
 	it("on not_found: writes sentinel, returns cleanly, skips writeFile and post-validation lookup", async () => {
 		const cache = makeCache();
 		const directClient: ArchiveDirectClient = {

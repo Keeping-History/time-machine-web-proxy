@@ -60,7 +60,15 @@ export const RATE_LIMIT_MAX_PAUSE_MS = 60 * 60_000;
 // never ends a 429 loop. A job that has been started this many times while
 // rate-limited is failed for good instead.
 export const RATE_LIMIT_MAX_STARTS = 5;
-const RATE_LIMIT_RE = /429|rate.?limit/i;
+
+/**
+ * Thrown when Wayback answered 429. The rate-limit guard classifies errors by
+ * this type only — never by message text, which embeds the requested URL: a
+ * URL like `/page429` failing for an unrelated reason must not pause the queue.
+ */
+export class WaybackRateLimitedError extends Error {
+	override name = "WaybackRateLimitedError";
+}
 
 async function emitProgress(
 	job: Job,
@@ -97,7 +105,9 @@ async function emitProgress(
  */
 function failOnFallback(result: ResolvedResult, url: string, ts: string): never {
 	const reason = result.reason ?? "unknown";
-	throw new Error(`direct fetch fallback for ${url} @ ${ts}: ${reason}`);
+	const message = `direct fetch fallback for ${url} @ ${ts}: ${reason}`;
+	if (reason === "http-429") throw new WaybackRateLimitedError(message);
+	throw new Error(message);
 }
 
 /** Pause before the next try after `consecutive` 429s in a row (1-based). */
@@ -129,11 +139,11 @@ function createRateLimitGuard(getWorker: () => Worker, logger: pino.Logger) {
 			consecutive429s = 0;
 			return result;
 		} catch (err: unknown) {
-			const msg = err instanceof Error ? err.message : String(err);
-			if (!RATE_LIMIT_RE.test(msg)) {
+			if (!(err instanceof WaybackRateLimitedError)) {
 				consecutive429s = 0;
 				throw err;
 			}
+			const msg = err.message;
 			consecutive429s += 1;
 			const started = job.attemptsStarted ?? 0;
 			if (started >= RATE_LIMIT_MAX_STARTS) {
