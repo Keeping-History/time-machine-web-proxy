@@ -1,5 +1,11 @@
 import { promises as fs } from "node:fs";
-import { type ConnectionOptions, type Job, type QueueEvents, Worker } from "bullmq";
+import {
+	type ConnectionOptions,
+	type Job,
+	type QueueEvents,
+	UnrecoverableError,
+	Worker,
+} from "bullmq";
 import type IORedis from "ioredis";
 import type pino from "pino";
 import type { ResolvedResult } from "../clients/wayback-direct-client";
@@ -41,10 +47,19 @@ const CRAWL_LOCK_DURATION_MS = 120_000;
 // A crawl run's Redis seen-set / page-budget keys expire after this long so a
 // later re-crawl of the same (host, time) starts fresh.
 const CRAWL_RUN_TTL_S = 6 * 60 * 60;
-// On a 429 from the direct fetch path we throttle the worker for one minute
-// before requeuing. Matches the Wayback cooldown documented in the original
-// downloader plan.
-const RATE_LIMIT_PAUSE_MS = 60_000;
+// On a 429 from the direct fetch path the whole exact queue pauses: Wayback is
+// refusing this server, not one URL, so every queued job would hit the same
+// wall. The pause starts at one minute and doubles with each consecutive 429
+// (1m, 2m, 4m … capped at 1h); any non-429 outcome resets it. A fixed 1-minute
+// pause re-probed a blocked Wayback ~120 times an hour, which kept the block in
+// place indefinitely.
+export const RATE_LIMIT_BASE_PAUSE_MS = 60_000;
+export const RATE_LIMIT_MAX_PAUSE_MS = 60 * 60_000;
+// `Worker.RateLimitError` sends a job back to wait WITHOUT consuming an attempt
+// (BullMQ only increments `attemptsStarted`), so the `attempts: 3` job option
+// never ends a 429 loop. A job that has been started this many times while
+// rate-limited is failed for good instead.
+export const RATE_LIMIT_MAX_STARTS = 5;
 const RATE_LIMIT_RE = /429|rate.?limit/i;
 
 async function emitProgress(
@@ -85,22 +100,59 @@ function failOnFallback(result: ResolvedResult, url: string, ts: string): never 
 	throw new Error(`direct fetch fallback for ${url} @ ${ts}: ${reason}`);
 }
 
+/** Pause before the next try after `consecutive` 429s in a row (1-based). */
+export function rateLimitPauseMs(consecutive: number): number {
+	const doublings = Math.max(0, consecutive - 1);
+	return Math.min(RATE_LIMIT_MAX_PAUSE_MS, RATE_LIMIT_BASE_PAUSE_MS * 2 ** doublings);
+}
+
 /**
- * Inspect a thrown error and, if its message contains a 429/rate-limit
- * signal, drive the BullMQ rate-limit + re-queue dance. Other errors are
- * re-thrown unchanged so BullMQ's retry policy handles them.
+ * Builds the 429 handler for one worker. It runs `fn` and inspects what it
+ * throws:
+ * - a 429/rate-limit error pauses the queue (escalating, see above) and sends
+ *   the job back to wait — unless the job has already been started
+ *   RATE_LIMIT_MAX_STARTS times, in which case `onGiveUp` runs and the job
+ *   fails with an UnrecoverableError (no further retries);
+ * - any other error is re-thrown unchanged for BullMQ's normal retry policy.
+ * The consecutive-429 count is shared by every job on the worker and resets as
+ * soon as `fn` finishes without a 429.
  */
-async function applyRateLimit<T>(worker: Worker, fn: () => Promise<T>): Promise<T> {
-	try {
-		return await fn();
-	} catch (err: unknown) {
-		const msg = err instanceof Error ? err.message : String(err);
-		if (RATE_LIMIT_RE.test(msg)) {
-			await worker.rateLimit(RATE_LIMIT_PAUSE_MS);
+function createRateLimitGuard(getWorker: () => Worker, logger: pino.Logger) {
+	let consecutive429s = 0;
+	return async function applyRateLimit<T>(
+		job: Job,
+		onGiveUp: () => Promise<void>,
+		fn: () => Promise<T>,
+	): Promise<T> {
+		try {
+			const result = await fn();
+			consecutive429s = 0;
+			return result;
+		} catch (err: unknown) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (!RATE_LIMIT_RE.test(msg)) {
+				consecutive429s = 0;
+				throw err;
+			}
+			consecutive429s += 1;
+			const started = job.attemptsStarted ?? 0;
+			if (started >= RATE_LIMIT_MAX_STARTS) {
+				logger.warn(
+					{ jobId: job.id, attemptsStarted: started, consecutive429s },
+					"[worker:archive-exact] rate-limited too many times — giving up on job",
+				);
+				await onGiveUp();
+				throw new UnrecoverableError(`rate-limited by Wayback after ${started} tries: ${msg}`);
+			}
+			const pauseMs = rateLimitPauseMs(consecutive429s);
+			logger.warn(
+				{ jobId: job.id, attemptsStarted: started, consecutive429s, pauseMs },
+				"[worker:archive-exact] rate-limited — pausing queue",
+			);
+			await getWorker().rateLimit(pauseMs);
 			throw Worker.RateLimitError();
 		}
-		throw err;
-	}
+	};
 }
 
 export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorkers {
@@ -168,6 +220,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 	// `let exact!: Worker` lets the processor closure reference the worker
 	// itself for `worker.rateLimit(...)`. Same pattern for crawl below.
 	let exact!: Worker;
+	const applyRateLimit = createRateLimitGuard(() => exact, logger);
 	exact = new Worker(
 		QUEUE_EXACT,
 		async (job) => {
@@ -193,7 +246,11 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 				// the `id_` path was healthy.
 				let resolvedTime: string | undefined;
 				let notFound = false;
-				await applyRateLimit(exact, async () => {
+				// Shared by the last-attempt path below and a rate-limit give-up: a
+				// short-lived (1h) sentinel makes the next request for this URL
+				// fast-fail via cache.lookup instead of queueing another job.
+				const writeTentativeSentinel = () => cache.writeTentativeNotFoundSentinel(time, url);
+				await applyRateLimit(job, writeTentativeSentinel, async () => {
 					const result = await directClient.fetchAtRequestedTime(url, time);
 					if (result.outcome === "ok") {
 						if (!result.body) {
@@ -224,7 +281,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 					// request fast-fails via cache.lookup instead of re-queuing the
 					// full BullMQ retry chain while CDX is down.
 					if (job.attemptsMade >= (job.opts?.attempts ?? 3) - 1) {
-						await cache.writeTentativeNotFoundSentinel(time, url);
+						await writeTentativeSentinel();
 					}
 					failOnFallback(result, url, time);
 				});

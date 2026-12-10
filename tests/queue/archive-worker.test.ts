@@ -58,18 +58,26 @@ jest.mock("bullmq", () => ({
 	__esModule: true,
 	Worker: WorkerMock,
 	QueueEvents: jest.fn(),
+	UnrecoverableError: class UnrecoverableError extends Error {
+		override name = "UnrecoverableError";
+	},
 }));
 
 // --- Imports (after mocks) ---------------------------------------------------
 
 import { promises as fsPromises } from "node:fs";
 import { Readable } from "node:stream";
+import { UnrecoverableError } from "bullmq";
 import type pino from "pino";
 import type { RequestedResult, ResolvedResult } from "../../src/clients/wayback-direct-client";
 import { discoverNavLinks, stripWaybackToolbar } from "../../src/lib/url-rewriter";
 import {
 	type ArchiveDirectClient,
 	attachQueueLogger,
+	RATE_LIMIT_BASE_PAUSE_MS,
+	RATE_LIMIT_MAX_PAUSE_MS,
+	RATE_LIMIT_MAX_STARTS,
+	rateLimitPauseMs,
 	startArchiveWorkers,
 } from "../../src/queue/archive-worker";
 import { QUEUE_CRAWL, QUEUE_EXACT } from "../../src/queue/jobs";
@@ -536,6 +544,67 @@ describe("exact worker processor", () => {
 		).rejects.toThrow("RateLimitError");
 		expect(worker.rateLimit).toHaveBeenCalledWith(60_000);
 		expect(rateLimitErrorMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("doubles the queue pause on each consecutive 429 and resets it after a non-429 outcome", async () => {
+		const fetchAtRequestedTime = jest.fn(
+			async (): Promise<RequestedResult> => ({ outcome: "fallback", reason: "http-429" }),
+		);
+		const directClient: ArchiveDirectClient = {
+			fetchAtRequestedTime,
+			fetchAtResolvedTime: jest.fn(),
+		};
+		startArchiveWorkers(baseOpts({ directClient }));
+		const worker = findWorker(QUEUE_EXACT);
+		const run = (id: string) =>
+			worker.processor({
+				...makeJob(id, { url: "https://example.com/", time: "20200101000000" }),
+				attemptsStarted: 1,
+			});
+
+		for (const id of ["a", "b", "c"]) await expect(run(id)).rejects.toThrow("RateLimitError");
+		expect(worker.rateLimit.mock.calls.map((c) => c[0])).toEqual([60_000, 120_000, 240_000]);
+
+		// A non-429 outcome (Wayback answered) resets the streak.
+		fetchAtRequestedTime.mockResolvedValueOnce({ outcome: "not_found" });
+		await run("d");
+		await expect(run("e")).rejects.toThrow("RateLimitError");
+		expect(worker.rateLimit).toHaveBeenLastCalledWith(60_000);
+	});
+
+	it("caps the queue pause at RATE_LIMIT_MAX_PAUSE_MS", () => {
+		expect(rateLimitPauseMs(1)).toBe(RATE_LIMIT_BASE_PAUSE_MS);
+		expect(rateLimitPauseMs(2)).toBe(2 * RATE_LIMIT_BASE_PAUSE_MS);
+		expect(rateLimitPauseMs(50)).toBe(RATE_LIMIT_MAX_PAUSE_MS);
+	});
+
+	it("fails a job for good (UnrecoverableError + tentative sentinel) once it has been started RATE_LIMIT_MAX_STARTS times while rate-limited", async () => {
+		const cache = makeCache();
+		const directClient: ArchiveDirectClient = {
+			fetchAtRequestedTime: jest.fn(async () => ({
+				outcome: "fallback" as const,
+				reason: "http-429",
+			})),
+			fetchAtResolvedTime: jest.fn(),
+		};
+		startArchiveWorkers(baseOpts({ cache, directClient }));
+		const worker = findWorker(QUEUE_EXACT);
+		const job = {
+			...makeJob("j-429-cap", { url: "https://example.com/", time: "20200101000000" }),
+			attemptsStarted: RATE_LIMIT_MAX_STARTS,
+			attemptsMade: 0,
+			opts: { attempts: 3 },
+		};
+
+		const err = await worker.processor(job).catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(UnrecoverableError);
+		expect((err as Error).message).toMatch(/rate-limited by Wayback after 5 tries/);
+		expect(worker.rateLimit).not.toHaveBeenCalled();
+		expect(rateLimitErrorMock).not.toHaveBeenCalled();
+		expect(cache.writeTentativeNotFoundSentinel).toHaveBeenCalledWith(
+			"20200101000000",
+			"https://example.com/",
+		);
 	});
 
 	it("re-throws non-rate-limit fallback errors so BullMQ exponential backoff retries", async () => {
