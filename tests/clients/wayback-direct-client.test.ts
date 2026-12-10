@@ -1,13 +1,21 @@
 // Tests for src/clients/wayback-direct-client.ts
 //
-// globalThis.fetch is stubbed per-test so we never make real network calls.
+// The HTTP transport (`httpGet`) is stubbed per-test so we never make real
+// network calls; src/lib/wayback-http.ts has its own tests against a local server.
 // The token-bucket test uses jest fake timers to control Date.now() and
 // setTimeout without real wall-clock delay.
 
 import { Readable } from "node:stream";
 import type pino from "pino";
-import { WaybackDirectClient } from "../../src/clients/wayback-direct-client";
+import {
+	WAYBACK_REQUEST_HEADERS,
+	WaybackDirectClient,
+} from "../../src/clients/wayback-direct-client";
 import { USER_AGENT_PRODUCT, WAYBACK_USER_AGENT } from "../../src/lib/user-agent";
+import type { WaybackGetOptions, WaybackResponse } from "../../src/lib/wayback-http";
+
+/** The transport stub every client in this file uses; reassigned per test. */
+let httpGet: jest.Mock;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -31,37 +39,31 @@ async function drainToString(readable: Readable): Promise<string> {
 	return Buffer.concat(chunks).toString("utf-8");
 }
 
-/** Build a minimal Response-like object that satisfies our fetch usage. */
+/** Build a WaybackResponse as the transport would return it. */
 function makeFetchResponse(opts: {
 	status: number;
 	url?: string;
 	headers?: Record<string, string>;
 	body?: string | Uint8Array;
-}): Response {
+}): WaybackResponse {
 	const headersMap = new Map(Object.entries(opts.headers ?? {}));
-	const bodyData = opts.body;
+	const bytes = opts.body === undefined ? Buffer.alloc(0) : Buffer.from(opts.body);
 	return {
 		status: opts.status,
-		ok: opts.status >= 200 && opts.status < 300,
 		url: opts.url ?? "",
 		headers: {
 			get: (name: string) => headersMap.get(name.toLowerCase()) ?? null,
 		},
-		body: bodyData !== undefined
-			? new ReadableStream<Uint8Array>({
-				start(controller) {
-					const bytes = typeof bodyData === "string" ? Buffer.from(bodyData) : Buffer.from(bodyData);
-					if (bytes.length > 0) controller.enqueue(bytes);
-					controller.close();
-				},
-			})
-			: null,
-		text: async () => (typeof bodyData === "string" ? bodyData : ""),
-	} as unknown as Response;
+		body: Readable.from(bytes.length > 0 ? [bytes] : []),
+	};
 }
 
 function makeClient(config?: ConstructorParameters<typeof WaybackDirectClient>[0]) {
-	return new WaybackDirectClient({ logger: makeLogger(), ...config });
+	return new WaybackDirectClient({
+		logger: makeLogger(),
+		httpGet: (url: string, opts: WaybackGetOptions) => httpGet(url, opts),
+		...config,
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -69,19 +71,9 @@ function makeClient(config?: ConstructorParameters<typeof WaybackDirectClient>[0
 // ---------------------------------------------------------------------------
 
 describe("WaybackDirectClient.fetchAtResolvedTime", () => {
-	let originalFetch: typeof globalThis.fetch;
-
-	beforeEach(() => {
-		originalFetch = globalThis.fetch;
-	});
-
-	afterEach(() => {
-		globalThis.fetch = originalFetch;
-	});
-
 	it("returns ok with body and contentType on HTTP 200", async () => {
 		const bodyText = "<html>hello</html>";
-		globalThis.fetch = jest.fn().mockResolvedValue(
+		httpGet = jest.fn().mockResolvedValue(
 			makeFetchResponse({
 				status: 200,
 				headers: { "content-type": "text/html; charset=utf-8" },
@@ -97,41 +89,41 @@ describe("WaybackDirectClient.fetchAtResolvedTime", () => {
 	});
 
 	it("constructs the correct id_ URL", async () => {
-		globalThis.fetch = jest.fn().mockResolvedValue(makeFetchResponse({ status: 200, body: "" }));
+		httpGet = jest.fn().mockResolvedValue(makeFetchResponse({ status: 200, body: "" }));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 		await client.fetchAtResolvedTime("http://example.com/page", "20200615120000");
-		expect(globalThis.fetch).toHaveBeenCalledWith(
+		expect(httpGet).toHaveBeenCalledWith(
 			"https://web.archive.org/web/20200615120000id_/http://example.com/page",
-			expect.objectContaining({ redirect: "follow" }),
+			expect.objectContaining({ headers: WAYBACK_REQUEST_HEADERS }),
 		);
 	});
 
-	it("identifies itself with a descriptive User-Agent (not undici's default 'node')", async () => {
-		globalThis.fetch = jest.fn(async () => makeFetchResponse({ status: 200, body: "" }));
+	it("sends only the curl-equivalent headers: our User-Agent and accept */*", async () => {
+		httpGet = jest.fn(async () => makeFetchResponse({ status: 200, body: "" }));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 		await client.fetchAtResolvedTime("http://example.com/", "20200615120000");
 		await client.fetchAtRequestedTime("http://example.com/", "20200615120000");
-		const calls = (globalThis.fetch as jest.Mock).mock.calls;
+		const calls = (httpGet as jest.Mock).mock.calls;
 		expect(calls).toHaveLength(2);
 		for (const [, init] of calls) {
-			expect(init.headers).toEqual({ "user-agent": WAYBACK_USER_AGENT });
+			expect(init.headers).toEqual({ "user-agent": WAYBACK_USER_AGENT, accept: "*/*" });
 		}
 		expect(WAYBACK_USER_AGENT.startsWith(`${USER_AGENT_PRODUCT}/`)).toBe(true);
 	});
 
 	it("returns not_found on HTTP 404", async () => {
-		globalThis.fetch = jest.fn().mockResolvedValue(makeFetchResponse({ status: 404 }));
+		httpGet = jest.fn().mockResolvedValue(makeFetchResponse({ status: 404 }));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 		const result = await client.fetchAtResolvedTime("http://example.com/", "20200101000000");
 		expect(result.outcome).toBe("not_found");
 	});
 
 	it("returns fallback with http-3xx reason when redirect chain exhausted (edge case)", async () => {
-		// With redirect: 'follow', fetch follows 3xx internally. This test covers
-		// the edge case where a 3xx status somehow reaches the handler (e.g. max
-		// redirects exceeded and fetch returns a status rather than throwing).
+		// The transport follows 3xx internally. This test covers the edge case
+		// where a 3xx status still reaches the handler (e.g. a 3xx with no
+		// Location header, which cannot be followed).
 		for (const status of [301, 302, 307, 308]) {
-			globalThis.fetch = jest.fn().mockResolvedValue(makeFetchResponse({ status }));
+			httpGet = jest.fn().mockResolvedValue(makeFetchResponse({ status }));
 			const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 			const result = await client.fetchAtResolvedTime("http://example.com/", "20200101000000");
 			expect(result.outcome).toBe("fallback");
@@ -140,7 +132,7 @@ describe("WaybackDirectClient.fetchAtResolvedTime", () => {
 	});
 
 	it("returns fallback on 5xx", async () => {
-		globalThis.fetch = jest.fn().mockResolvedValue(makeFetchResponse({ status: 503 }));
+		httpGet = jest.fn().mockResolvedValue(makeFetchResponse({ status: 503 }));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 		const result = await client.fetchAtResolvedTime("http://example.com/", "20200101000000");
 		expect(result.outcome).toBe("fallback");
@@ -148,7 +140,7 @@ describe("WaybackDirectClient.fetchAtResolvedTime", () => {
 	});
 
 	it("returns fallback with reason on fetch error (timeout / network)", async () => {
-		globalThis.fetch = jest.fn().mockRejectedValue(new Error("AbortError: timeout"));
+		httpGet = jest.fn().mockRejectedValue(new Error("AbortError: timeout"));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 		const result = await client.fetchAtResolvedTime("http://example.com/", "20200101000000");
 		expect(result.outcome).toBe("fallback");
@@ -156,43 +148,35 @@ describe("WaybackDirectClient.fetchAtResolvedTime", () => {
 	});
 
 	it("returns fallback with bad-timestamp for a non-14-digit ts", async () => {
-		globalThis.fetch = jest.fn();
+		httpGet = jest.fn();
 		const client = makeClient();
 		const result = await client.fetchAtResolvedTime("http://example.com/", "2020");
 		expect(result).toEqual({ outcome: "fallback", reason: "bad-timestamp" });
-		expect(globalThis.fetch).not.toHaveBeenCalled();
+		expect(httpGet).not.toHaveBeenCalled();
 	});
 
 	it("returns fallback with bad-timestamp for empty string", async () => {
-		globalThis.fetch = jest.fn();
+		httpGet = jest.fn();
 		const client = makeClient();
 		const result = await client.fetchAtResolvedTime("http://example.com/", "");
 		expect(result).toEqual({ outcome: "fallback", reason: "bad-timestamp" });
-		expect(globalThis.fetch).not.toHaveBeenCalled();
+		expect(httpGet).not.toHaveBeenCalled();
 	});
 
-	it("uses redirect: 'follow' so 3xx responses from Wayback are transparently followed", async () => {
-		globalThis.fetch = jest.fn().mockResolvedValue(makeFetchResponse({ status: 200, body: "" }));
-		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
-		await client.fetchAtResolvedTime("http://example.com/", "20200101000000");
-		const [, opts] = (globalThis.fetch as jest.Mock).mock.calls[0] as [string, RequestInit];
-		expect(opts.redirect).toBe("follow");
-	});
-
-	it("passes AbortSignal.timeout to fetch (respects timeoutMs)", async () => {
-		globalThis.fetch = jest.fn().mockResolvedValue(makeFetchResponse({ status: 200, body: "" }));
+	it("passes AbortSignal.timeout to the transport (respects timeoutMs)", async () => {
+		httpGet = jest.fn().mockResolvedValue(makeFetchResponse({ status: 200, body: "" }));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000, timeoutMs: 5000 });
 		await client.fetchAtResolvedTime("http://example.com/", "20200101000000");
-		const [, opts] = (globalThis.fetch as jest.Mock).mock.calls[0] as [string, RequestInit];
+		const [, opts] = (httpGet as jest.Mock).mock.calls[0] as [string, WaybackGetOptions];
 		expect(opts.signal).toBeDefined();
 	});
 
 	it("logs the archiveUrl and HTTP status at info level on successful response", async () => {
-		globalThis.fetch = jest
+		httpGet = jest
 			.fn()
 			.mockResolvedValue(makeFetchResponse({ status: 200, body: "ok" }));
 		const logger = makeLogger();
-		const client = new WaybackDirectClient({ logger, ratePerSecond: 1000, burst: 1000 });
+		const client = makeClient({ logger, ratePerSecond: 1000, burst: 1000 });
 		await client.fetchAtResolvedTime("http://example.com/", "20200101000000");
 		expect(logger.info).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -205,9 +189,9 @@ describe("WaybackDirectClient.fetchAtResolvedTime", () => {
 
 	it("logs network errors at warn level (not debug)", async () => {
 		const networkErr = new Error("ETIMEDOUT");
-		globalThis.fetch = jest.fn().mockRejectedValue(networkErr);
+		httpGet = jest.fn().mockRejectedValue(networkErr);
 		const logger = makeLogger();
-		const client = new WaybackDirectClient({ logger, ratePerSecond: 1000, burst: 1000 });
+		const client = makeClient({ logger, ratePerSecond: 1000, burst: 1000 });
 		await client.fetchAtResolvedTime("http://example.com/", "20200101000000");
 		expect(logger.warn).toHaveBeenCalledWith(
 			expect.objectContaining({ archiveUrl: expect.stringContaining("id_") }),
@@ -226,19 +210,9 @@ describe("WaybackDirectClient.fetchAtResolvedTime", () => {
 // ---------------------------------------------------------------------------
 
 describe("WaybackDirectClient.fetchAtRequestedTime", () => {
-	let originalFetch: typeof globalThis.fetch;
-
-	beforeEach(() => {
-		originalFetch = globalThis.fetch;
-	});
-
-	afterEach(() => {
-		globalThis.fetch = originalFetch;
-	});
-
 	it("returns ok with resolvedTime parsed from the final response URL", async () => {
 		const finalUrl = "https://web.archive.org/web/20200615120000id_/http://example.com/page";
-		globalThis.fetch = jest.fn().mockResolvedValue(
+		httpGet = jest.fn().mockResolvedValue(
 			makeFetchResponse({
 				status: 200,
 				url: finalUrl,
@@ -254,26 +228,26 @@ describe("WaybackDirectClient.fetchAtRequestedTime", () => {
 	});
 
 	it("constructs the correct im_ URL", async () => {
-		globalThis.fetch = jest
+		httpGet = jest
 			.fn()
 			.mockResolvedValue(makeFetchResponse({ status: 200, url: "", body: "" }));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 		await client.fetchAtRequestedTime("http://example.com/", "20200101000000");
-		expect(globalThis.fetch).toHaveBeenCalledWith(
+		expect(httpGet).toHaveBeenCalledWith(
 			"https://web.archive.org/web/20200101000000id_/http://example.com/",
-			expect.objectContaining({ redirect: "follow" }),
+			expect.objectContaining({ headers: WAYBACK_REQUEST_HEADERS }),
 		);
 	});
 
 	it("returns not_found on HTTP 404", async () => {
-		globalThis.fetch = jest.fn().mockResolvedValue(makeFetchResponse({ status: 404 }));
+		httpGet = jest.fn().mockResolvedValue(makeFetchResponse({ status: 404 }));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 		const result = await client.fetchAtRequestedTime("http://example.com/", "20200101000000");
 		expect(result.outcome).toBe("not_found");
 	});
 
 	it("returns fallback on 5xx", async () => {
-		globalThis.fetch = jest.fn().mockResolvedValue(makeFetchResponse({ status: 500 }));
+		httpGet = jest.fn().mockResolvedValue(makeFetchResponse({ status: 500 }));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 		const result = await client.fetchAtRequestedTime("http://example.com/", "20200101000000");
 		expect(result.outcome).toBe("fallback");
@@ -281,7 +255,7 @@ describe("WaybackDirectClient.fetchAtRequestedTime", () => {
 	});
 
 	it("returns fallback on fetch error", async () => {
-		globalThis.fetch = jest.fn().mockRejectedValue(new Error("network error"));
+		httpGet = jest.fn().mockRejectedValue(new Error("network error"));
 		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
 		const result = await client.fetchAtRequestedTime("http://example.com/", "20200101000000");
 		expect(result.outcome).toBe("fallback");
@@ -289,15 +263,15 @@ describe("WaybackDirectClient.fetchAtRequestedTime", () => {
 	});
 
 	it("returns fallback with bad-timestamp for non-14-digit ts", async () => {
-		globalThis.fetch = jest.fn();
+		httpGet = jest.fn();
 		const client = makeClient();
 		const result = await client.fetchAtRequestedTime("http://example.com/", "abc");
 		expect(result).toEqual({ outcome: "fallback", reason: "bad-timestamp" });
-		expect(globalThis.fetch).not.toHaveBeenCalled();
+		expect(httpGet).not.toHaveBeenCalled();
 	});
 
 	it("handles missing resolvedTime (final URL doesn't contain id_ pattern)", async () => {
-		globalThis.fetch = jest.fn().mockResolvedValue(
+		httpGet = jest.fn().mockResolvedValue(
 			makeFetchResponse({
 				status: 200,
 				// URL without the id_ pattern (e.g. redirect to non-wayback host)
@@ -311,22 +285,12 @@ describe("WaybackDirectClient.fetchAtRequestedTime", () => {
 		expect(result.resolvedTime).toBeUndefined();
 	});
 
-	it("follows redirects (redirect: 'follow')", async () => {
-		globalThis.fetch = jest
-			.fn()
-			.mockResolvedValue(makeFetchResponse({ status: 200, url: "", body: "" }));
-		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
-		await client.fetchAtRequestedTime("http://example.com/", "20200101000000");
-		const [, opts] = (globalThis.fetch as jest.Mock).mock.calls[0] as [string, RequestInit];
-		expect(opts.redirect).toBe("follow");
-	});
-
 	it("logs the archiveUrl and HTTP status at info level on successful response", async () => {
-		globalThis.fetch = jest.fn().mockResolvedValue(
+		httpGet = jest.fn().mockResolvedValue(
 			makeFetchResponse({ status: 200, url: "https://web.archive.org/web/20200101120000id_/http://example.com/", body: "ok" }),
 		);
 		const logger = makeLogger();
-		const client = new WaybackDirectClient({ logger, ratePerSecond: 1000, burst: 1000 });
+		const client = makeClient({ logger, ratePerSecond: 1000, burst: 1000 });
 		await client.fetchAtRequestedTime("http://example.com/", "20200101000000");
 		expect(logger.info).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -339,9 +303,9 @@ describe("WaybackDirectClient.fetchAtRequestedTime", () => {
 
 	it("logs network errors at warn level (not debug)", async () => {
 		const networkErr = new Error("ETIMEDOUT");
-		globalThis.fetch = jest.fn().mockRejectedValue(networkErr);
+		httpGet = jest.fn().mockRejectedValue(networkErr);
 		const logger = makeLogger();
-		const client = new WaybackDirectClient({ logger, ratePerSecond: 1000, burst: 1000 });
+		const client = makeClient({ logger, ratePerSecond: 1000, burst: 1000 });
 		await client.fetchAtRequestedTime("http://example.com/", "20200101000000");
 		expect(logger.warn).toHaveBeenCalledWith(
 			expect.objectContaining({ archiveUrl: expect.stringContaining("id_") }),
@@ -359,23 +323,20 @@ describe("WaybackDirectClient.fetchAtRequestedTime", () => {
 // ---------------------------------------------------------------------------
 
 describe("WaybackDirectClient token bucket", () => {
-	let originalFetch: typeof globalThis.fetch;
-
 	beforeEach(() => {
-		originalFetch = globalThis.fetch;
-		// Minimal fetch stub that resolves immediately
-		globalThis.fetch = jest.fn().mockResolvedValue(makeFetchResponse({ status: 200, body: "" }));
+		// Minimal transport stub that resolves immediately, with a fresh response
+		// per call (as the real transport returns).
+		httpGet = jest.fn(async () => makeFetchResponse({ status: 200, body: "" }));
 		jest.useFakeTimers();
 	});
 
 	afterEach(() => {
-		globalThis.fetch = originalFetch;
 		jest.useRealTimers();
 	});
 
 	it("with rate=20/s burst=30, at most 30 calls issue immediately in the first burst", async () => {
 		// Client with rate=20/s burst=30
-		const client = new WaybackDirectClient({
+		const client = makeClient({
 			ratePerSecond: 20,
 			burst: 30,
 			timeoutMs: 10_000,
@@ -398,7 +359,7 @@ describe("WaybackDirectClient token bucket", () => {
 
 		// At this point, fetch should have been called for the burst of 30 calls,
 		// but not for the remaining 20 which are waiting on setTimeout.
-		const callsBefore = (globalThis.fetch as jest.Mock).mock.calls.length;
+		const callsBefore = (httpGet as jest.Mock).mock.calls.length;
 		expect(callsBefore).toBeLessThanOrEqual(30);
 
 		// Advance time by 1 second so the remaining 20 tokens accumulate.
@@ -411,19 +372,19 @@ describe("WaybackDirectClient token bucket", () => {
 
 		// Resolve all pending
 		await Promise.allSettled(promises);
-		const callsAfter = (globalThis.fetch as jest.Mock).mock.calls.length;
+		const callsAfter = (httpGet as jest.Mock).mock.calls.length;
 		expect(callsAfter).toBe(TOTAL);
 	});
 
 	it("uses DEFAULT_TIMEOUT_MS (10_000) when no timeoutMs is provided in config", () => {
-		const client = new WaybackDirectClient({ logger: makeLogger() });
+		const client = makeClient({ logger: makeLogger() });
 		expect((client as unknown as { timeoutMs: number }).timeoutMs).toBe(10_000);
 	});
 
 	it("uses config.timeoutMs when provided, ignoring any DIRECT_FETCH_TIMEOUT_MS env var", () => {
 		const orig = process.env.DIRECT_FETCH_TIMEOUT_MS;
 		process.env.DIRECT_FETCH_TIMEOUT_MS = "7777";
-		const client = new WaybackDirectClient({ logger: makeLogger(), timeoutMs: 5000 });
+		const client = makeClient({ logger: makeLogger(), timeoutMs: 5000 });
 		expect((client as unknown as { timeoutMs: number }).timeoutMs).toBe(5000);
 		process.env.DIRECT_FETCH_TIMEOUT_MS = orig;
 	});
@@ -442,20 +403,13 @@ function makeEconnRefusedError(): TypeError {
 }
 
 describe("WaybackDirectClient circuit breaker", () => {
-	let originalFetch: typeof globalThis.fetch;
-
-	beforeEach(() => {
-		originalFetch = globalThis.fetch;
-	});
-
 	afterEach(() => {
-		globalThis.fetch = originalFetch;
 		jest.useRealTimers();
 	});
 
 	it("CLOSED → OPEN on first ECONNREFUSED; subsequent calls short-circuit without fetch", async () => {
 		const fetchMock = jest.fn().mockRejectedValue(makeEconnRefusedError());
-		globalThis.fetch = fetchMock;
+		httpGet = fetchMock;
 		const client = makeClient({
 			ratePerSecond: 1000,
 			burst: 1000,
@@ -481,7 +435,7 @@ describe("WaybackDirectClient circuit breaker", () => {
 
 	it("non-ECONNREFUSED fetch errors do NOT trip the breaker", async () => {
 		const fetchMock = jest.fn().mockRejectedValue(new Error("AbortError: timeout"));
-		globalThis.fetch = fetchMock;
+		httpGet = fetchMock;
 		const client = makeClient({
 			ratePerSecond: 1000,
 			burst: 1000,
@@ -502,7 +456,7 @@ describe("WaybackDirectClient circuit breaker", () => {
 		fetchMock.mockResolvedValueOnce(makeFetchResponse({ status: 503 }));
 		fetchMock.mockResolvedValueOnce(makeFetchResponse({ status: 404 }));
 		fetchMock.mockResolvedValueOnce(makeFetchResponse({ status: 200, body: "x" }));
-		globalThis.fetch = fetchMock;
+		httpGet = fetchMock;
 		const client = makeClient({
 			ratePerSecond: 1000,
 			burst: 1000,
@@ -523,7 +477,7 @@ describe("WaybackDirectClient circuit breaker", () => {
 		fetchMock.mockRejectedValueOnce(makeEconnRefusedError()); // opens
 		fetchMock.mockResolvedValueOnce(makeFetchResponse({ status: 200, body: "probe-ok" })); // probe
 		fetchMock.mockResolvedValueOnce(makeFetchResponse({ status: 200, body: "after-close" }));
-		globalThis.fetch = fetchMock;
+		httpGet = fetchMock;
 
 		const client = makeClient({
 			ratePerSecond: 1000,
@@ -558,7 +512,7 @@ describe("WaybackDirectClient circuit breaker", () => {
 	it("HALF_OPEN probe ECONNREFUSED doubles cooldown each round, capped at maxMs", async () => {
 		jest.useFakeTimers({ now: 0 });
 		const fetchMock = jest.fn().mockRejectedValue(makeEconnRefusedError());
-		globalThis.fetch = fetchMock;
+		httpGet = fetchMock;
 		const client = makeClient({
 			ratePerSecond: 1000,
 			burst: 1000,
@@ -619,15 +573,15 @@ describe("WaybackDirectClient circuit breaker", () => {
 
 	it("concurrent calls during HALF_OPEN get circuit-half-open-busy fast-fail; only one probe", async () => {
 		jest.useFakeTimers({ now: 0 });
-		let resolveProbe!: (r: Response) => void;
-		const probePromise = new Promise<Response>((r) => {
+		let resolveProbe!: (r: WaybackResponse) => void;
+		const probePromise = new Promise<WaybackResponse>((r) => {
 			resolveProbe = r;
 		});
 
 		const fetchMock = jest.fn();
 		fetchMock.mockRejectedValueOnce(makeEconnRefusedError()); // opens
 		fetchMock.mockReturnValueOnce(probePromise); // probe (held)
-		globalThis.fetch = fetchMock;
+		httpGet = fetchMock;
 
 		const client = makeClient({
 			ratePerSecond: 1000,

@@ -1,9 +1,10 @@
-import { Readable } from "node:stream";
+import type { Readable } from "node:stream";
 import type pino from "pino";
 import { TIMESTAMP_RE } from "../lib/archive-time";
 import { describeFetchError } from "../lib/errors";
 import { logger as defaultLogger } from "../lib/logger";
 import { WAYBACK_USER_AGENT } from "../lib/user-agent";
+import { type WaybackGet, type WaybackResponse, waybackGet } from "../lib/wayback-http";
 const RESOLVED_TIME_RE = /\/web\/(\d{14})id_\//;
 const WAYBACK_BASE = "https://web.archive.org/web";
 
@@ -14,7 +15,17 @@ const DEFAULT_BREAKER_BASE_MS = 5_000;
 const DEFAULT_BREAKER_MAX_MS = 600_000;
 
 /**
- * Convert a successful fetch Response into a Node Readable that can never crash
+ * Every header we send to Wayback, and nothing else: the same set curl sends,
+ * with our own identifying User-Agent. See `src/lib/wayback-http.ts` for why
+ * this client does not use `fetch()`.
+ */
+export const WAYBACK_REQUEST_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+	"user-agent": WAYBACK_USER_AGENT,
+	accept: "*/*",
+});
+
+/**
+ * Return a successful response's body as a Node Readable that can never crash
  * the process.
  *
  * The request is made with `AbortSignal.timeout`, which stays armed until the
@@ -31,22 +42,20 @@ const DEFAULT_BREAKER_MAX_MS = 600_000;
  * observes/propagates the error for job-failure accounting — the no-op only
  * absorbs the orphaned-stream case.
  */
-function toCrashSafeBody(res: Response): Readable {
-	const body = res.body
-		? Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0])
-		: Readable.from([]);
-	body.on("error", () => {});
-	return body;
+function toCrashSafeBody(res: WaybackResponse): Readable {
+	res.body.on("error", () => {});
+	return res.body;
 }
 
 /**
  * Release a response body we are NOT going to hand to a consumer (the 4xx/5xx
- * paths). Leaving it undrained keeps the AbortSignal.timeout armed against a
- * dangling stream; cancelling tears it down now so nothing fires later. Errors
- * are ignored — the stream may already be closed.
+ * paths). Draining it frees the connection for reuse instead of leaving a
+ * dangling stream for the AbortSignal.timeout to abort later. Errors are
+ * ignored — the stream may already be closed.
  */
-function discardBody(res: Response): void {
-	void res.body?.cancel().catch(() => {});
+function discardBody(res: WaybackResponse): void {
+	res.body.on("error", () => {});
+	res.body.resume();
 }
 
 export type DirectFetchOutcome = "ok" | "not_found" | "fallback";
@@ -71,6 +80,8 @@ export interface WaybackDirectClientConfig {
 	/** Maximum cooldown after repeated HALF_OPEN probe failures, ms. Default 600_000. */
 	breakerMaxMs?: number;
 	logger?: pino.Logger;
+	/** HTTP transport. Defaults to `waybackGet`; tests inject a stub. */
+	httpGet?: WaybackGet;
 }
 
 /**
@@ -209,13 +220,14 @@ class TokenBucket {
  *   may not have a capture; Wayback redirects to the nearest snapshot.
  *   Extracts resolvedTime from the final response URL.
  *
- * Both methods use `redirect: "follow"` and share a token bucket + circuit breaker.
+ * Both methods follow redirects and share a token bucket + circuit breaker.
  */
 export class WaybackDirectClient {
 	private readonly bucket: TokenBucket;
 	private readonly timeoutMs: number;
 	private readonly breaker: CircuitBreaker;
 	private readonly log: pino.Logger;
+	private readonly httpGet: WaybackGet;
 
 	constructor(config: WaybackDirectClientConfig = {}) {
 		this.bucket = new TokenBucket(
@@ -228,6 +240,7 @@ export class WaybackDirectClient {
 			config.breakerMaxMs ?? DEFAULT_BREAKER_MAX_MS,
 		);
 		this.log = config.logger ?? defaultLogger;
+		this.httpGet = config.httpGet ?? waybackGet;
 	}
 
 	/** Waits for a rate-limit token to become available and consumes it. */
@@ -242,8 +255,8 @@ export class WaybackDirectClient {
 
 	/**
 	 * Fetches the Wayback snapshot at exactly the given timestamp using the
-	 * `id_` modifier (raw content, no Wayback toolbar). Uses `redirect: "follow"`
-	 * so Wayback redirects to the nearest capture are transparently followed.
+	 * `id_` modifier (raw content, no Wayback toolbar). Wayback redirects to the
+	 * nearest capture are followed transparently.
 	 *
 	 * Returns:
 	 *   - `ok` + body/contentType on 200
@@ -266,17 +279,15 @@ export class WaybackDirectClient {
 		const archiveUrl = `${WAYBACK_BASE}/${ts}id_/${url}`;
 		this.log.debug({ archiveUrl, ts }, "[direct] resolved-fetch");
 
-		let res: Response;
+		let res: WaybackResponse;
 		try {
-			res = await globalThis.fetch(archiveUrl, {
-				redirect: "follow",
-				headers: { "user-agent": WAYBACK_USER_AGENT },
+			res = await this.httpGet(archiveUrl, {
+				headers: { ...WAYBACK_REQUEST_HEADERS },
 				signal: AbortSignal.timeout(this.timeoutMs),
 			});
 		} catch (e) {
-			// undici wraps the real failure in a generic `TypeError: fetch failed`
-			// whose `.cause` is the actual SystemError (ENOTFOUND, ECONNRESET,
-			// AbortError on timeout, "no healthy proxy" from the rotator, etc.).
+			// Errors may arrive bare (ENOTFOUND, ECONNRESET, a timeout, "no healthy
+			// proxy" from the rotator) or wrapped with the real error on `.cause`.
 			// Unwrap so the operator sees the actual cause, not the wrapper.
 			if (isEconnRefused(e)) {
 				this.breaker.recordEconnRefused();
@@ -337,11 +348,10 @@ export class WaybackDirectClient {
 		const archiveUrl = `${WAYBACK_BASE}/${ts}id_/${url}`;
 		this.log.debug({ archiveUrl, ts }, "[direct] requested-fetch");
 
-		let res: Response;
+		let res: WaybackResponse;
 		try {
-			res = await globalThis.fetch(archiveUrl, {
-				redirect: "follow",
-				headers: { "user-agent": WAYBACK_USER_AGENT },
+			res = await this.httpGet(archiveUrl, {
+				headers: { ...WAYBACK_REQUEST_HEADERS },
 				signal: AbortSignal.timeout(this.timeoutMs),
 			});
 		} catch (e) {
