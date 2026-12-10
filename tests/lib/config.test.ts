@@ -145,30 +145,6 @@ describe("loadConfig", () => {
 		expect(config.crawlMaxDepth).toBe(6);
 	});
 
-	it("CDX_CACHE_ENABLED defaults to true when unset or empty", () => {
-		delete process.env.CDX_CACHE_ENABLED;
-		expect(loadConfig().cdxCacheEnabled).toBe(true);
-
-		process.env.CDX_CACHE_ENABLED = "";
-		expect(loadConfig().cdxCacheEnabled).toBe(true);
-	});
-
-	it("CDX_CACHE_ENABLED=false (case-insensitive) disables the cache", () => {
-		process.env.CDX_CACHE_ENABLED = "false";
-		expect(loadConfig().cdxCacheEnabled).toBe(false);
-
-		process.env.CDX_CACHE_ENABLED = "FALSE";
-		expect(loadConfig().cdxCacheEnabled).toBe(false);
-
-		process.env.CDX_CACHE_ENABLED = "False";
-		expect(loadConfig().cdxCacheEnabled).toBe(false);
-	});
-
-	it("CDX_CACHE_ENABLED=true keeps the cache enabled", () => {
-		process.env.CDX_CACHE_ENABLED = "true";
-		expect(loadConfig().cdxCacheEnabled).toBe(true);
-	});
-
 	it("CRAWL_MAX_DEPTH defaults to 3 when unset", () => {
 		delete process.env.CRAWL_MAX_DEPTH;
 		expect(loadConfig().crawlMaxDepth).toBe(3);

@@ -123,7 +123,6 @@ const baseConfig: Config = {
 	prewarmEnabled: true,
 	prewarmMaxAssetsPerPage: 100,
 	notFoundTtlDays: 30,
-	cdxCacheEnabled: true,
 	lockTime: false,
 	domainRemap: {},
 };

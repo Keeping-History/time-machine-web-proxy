@@ -986,9 +986,9 @@ describe("ProxyService.fetch — CSS inlining", () => {
 	const CSS_TS = TIME;
 	const CSS_CONTENT = "body { color: red; }";
 
-	// baseConfig omits lockTime and cdxCacheEnabled; supply them so buildCssFetcher
-	// receives a well-typed config and rewriteCssUrls gets lockTime=false rather than undefined.
-	const inlineConfig = { ...baseConfig, lockTime: false, cdxCacheEnabled: false } as unknown as typeof baseConfig;
+	// baseConfig omits lockTime; supply it so buildCssFetcher receives a
+	// well-typed config and rewriteCssUrls gets lockTime=false rather than undefined.
+	const inlineConfig = { ...baseConfig, lockTime: false } as unknown as typeof baseConfig;
 
 	const htmlWithLink = (href: string) =>
 		`<html><head><link rel="stylesheet" href="${href}"></head><body>hello</body></html>`;
