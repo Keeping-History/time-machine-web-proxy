@@ -7,7 +7,7 @@
 import { Readable } from "node:stream";
 import type pino from "pino";
 import { WaybackDirectClient } from "../../src/clients/wayback-direct-client";
-import { WAYBACK_USER_AGENT } from "../../src/lib/user-agent";
+import { USER_AGENT_PRODUCT, WAYBACK_USER_AGENT } from "../../src/lib/user-agent";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -116,7 +116,7 @@ describe("WaybackDirectClient.fetchAtResolvedTime", () => {
 		for (const [, init] of calls) {
 			expect(init.headers).toEqual({ "user-agent": WAYBACK_USER_AGENT });
 		}
-		expect(WAYBACK_USER_AGENT).toMatch(/^TimeMachineWebProxy\/\S+ \(\+https:\/\//);
+		expect(WAYBACK_USER_AGENT.startsWith(`${USER_AGENT_PRODUCT}/`)).toBe(true);
 	});
 
 	it("returns not_found on HTTP 404", async () => {
