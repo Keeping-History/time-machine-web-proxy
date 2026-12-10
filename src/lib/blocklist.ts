@@ -11,10 +11,6 @@ import type pino from "pino";
 // `*.host` matches every subdomain plus the apex — the same wildcard
 // semantics as WHITELIST_HOSTS. A missing file means "no blocklist".
 const CONFIG_FILENAME = "config.json";
-// How long a loaded list is trusted before re-reading the file. Bounds the
-// GCS FUSE reads to one per interval while letting bucket edits take effect
-// without a restart.
-const RELOAD_INTERVAL_MS = 60_000;
 
 /**
  * Loads and caches the blocked-domain list from `<cacheDir>/config.json`.
@@ -33,7 +29,10 @@ export class BlocklistService {
 	constructor(
 		private readonly cacheDir: string,
 		private readonly logger: pino.Logger,
-		private readonly reloadIntervalMs: number = RELOAD_INTERVAL_MS,
+		/** How long a loaded list is trusted before re-reading the file
+		 *  (BLOCKLIST_RELOAD_INTERVAL_MS). Bounds reads of the shared mount to one
+		 *  per interval while letting edits take effect without a restart. */
+		private readonly reloadIntervalMs: number,
 	) {}
 
 	async isBlocked(hostname: string): Promise<boolean> {

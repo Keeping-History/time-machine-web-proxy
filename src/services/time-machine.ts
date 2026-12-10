@@ -51,9 +51,6 @@ export interface HandlerDeps {
 	readonly getStatus?: () => Promise<SystemStatus>;
 }
 
-/** Max meta-refresh hops followed server-side before serving the stub as-is. */
-const MAX_REDIRECT_HOPS = 5;
-
 /** Origin + path + query, host lower-cased and one trailing slash trimmed —
  * a loose key for loop detection, not a security decision. */
 function normalizeForLoop(url: string): string {
@@ -68,7 +65,8 @@ function normalizeForLoop(url: string): string {
 /**
  * Fetch `url`, and while the proxy reports a meta-refresh redirect, re-validate
  * the destination (SSRF + whitelist — the same boundary the handlers enforce on
- * the initial URL) and re-fetch it. Bounded by MAX_REDIRECT_HOPS and a visited
+ * the initial URL) and re-fetch it. Bounded by config.maxRedirectHops
+ * (MAX_REDIRECT_HOPS) and a visited
  * set (kills A→B→A loops and self-refresh). On hop-limit, revisit, or a
  * destination that fails validation/whitelist, returns the last (fully
  * rewritten) stub result so the client degrades to today's behavior.
@@ -104,7 +102,7 @@ export async function resolveFollowingRedirects(
 		}
 		if (!result.redirect) return result;
 
-		if (hop >= MAX_REDIRECT_HOPS) {
+		if (hop >= deps.config.maxRedirectHops) {
 			deps.logger.warn(
 				{ from: currentUrl, to: result.redirect.url, hop },
 				"[meta-refresh] hop limit reached; serving stub",

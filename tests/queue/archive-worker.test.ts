@@ -234,6 +234,8 @@ function baseOpts(
 		redis: null,
 		crawlMaxDepth: 3,
 		crawlMaxPages: 1000,
+		crawlLockDurationMs: 120_000,
+		crawlRunTtlSeconds: 21_600,
 		rateLimit: RATE_LIMIT,
 		...overrides,
 	};
@@ -298,6 +300,22 @@ describe("startArchiveWorkers", () => {
 		expect(crawl.opts.lockDuration).toBe(120_000);
 		expect(crawl.opts.stalledInterval).toBe(30_000);
 		expect(crawl.opts.maxStalledCount).toBe(2);
+	});
+
+	it("uses the configured crawl lock duration and crawl-run TTL", async () => {
+		const redis = makeRedis();
+		startArchiveWorkers(
+			baseOpts({
+				redis: redis as unknown as Parameters<typeof startArchiveWorkers>[0]["redis"],
+				crawlLockDurationMs: 45_000,
+				crawlRunTtlSeconds: 900,
+			}),
+		);
+		const crawl = findWorker(QUEUE_CRAWL);
+		expect(crawl.opts.lockDuration).toBe(45_000);
+
+		await crawl.processor(makeJob("c1", { host: "example.com", time: "20200101000000" }));
+		expect(redis.expire).toHaveBeenCalledWith("tm-crawl:seen:example.com:20200101000000", 900);
 	});
 
 	it("registers a 'failed' event listener on each worker", () => {

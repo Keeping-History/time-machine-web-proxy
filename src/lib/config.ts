@@ -233,6 +233,65 @@ export function loadConfig(): Config {
 			60_000,
 			604_800_000,
 		),
+		jobKeepCompletedCount: parseIntInRange(
+			process.env.JOB_KEEP_COMPLETED_COUNT,
+			"JOB_KEEP_COMPLETED_COUNT",
+			100,
+			1,
+			100_000,
+		),
+		jobKeepCompletedAgeSeconds: parseIntInRange(
+			process.env.JOB_KEEP_COMPLETED_AGE_SECONDS,
+			"JOB_KEEP_COMPLETED_AGE_SECONDS",
+			3_600,
+			60,
+			604_800,
+		),
+		jobKeepFailedCount: parseIntInRange(
+			process.env.JOB_KEEP_FAILED_COUNT,
+			"JOB_KEEP_FAILED_COUNT",
+			1_000,
+			0,
+			1_000_000,
+		),
+
+		// Crawl / redirect / housekeeping
+		crawlLockDurationMs: parseIntInRange(
+			process.env.CRAWL_LOCK_DURATION_MS,
+			"CRAWL_LOCK_DURATION_MS",
+			120_000,
+			10_000,
+			3_600_000,
+		),
+		crawlRunTtlSeconds: parseIntInRange(
+			process.env.CRAWL_RUN_TTL_SECONDS,
+			"CRAWL_RUN_TTL_SECONDS",
+			21_600,
+			60,
+			604_800,
+		),
+		hostBudgetTtlSeconds: parseIntInRange(
+			process.env.HOST_BUDGET_TTL_SECONDS,
+			"HOST_BUDGET_TTL_SECONDS",
+			86_400,
+			60,
+			2_592_000,
+		),
+		maxRedirectHops: parseIntInRange(process.env.MAX_REDIRECT_HOPS, "MAX_REDIRECT_HOPS", 5, 0, 50),
+		blocklistReloadIntervalMs: parseIntInRange(
+			process.env.BLOCKLIST_RELOAD_INTERVAL_MS,
+			"BLOCKLIST_RELOAD_INTERVAL_MS",
+			60_000,
+			1_000,
+			86_400_000,
+		),
+		outboundProxyProbeTimeoutMs: parseIntInRange(
+			process.env.OUTBOUND_PROXY_PROBE_TIMEOUT_MS,
+			"OUTBOUND_PROXY_PROBE_TIMEOUT_MS",
+			30_000,
+			1_000,
+			300_000,
+		),
 
 		// Prewarm knobs
 		prewarmEnabled: parseBool(process.env.PREWARM_ENABLED, "PREWARM_ENABLED", true),

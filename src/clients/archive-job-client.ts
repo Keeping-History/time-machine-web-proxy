@@ -19,37 +19,39 @@ const crawlJobId = (host: string, time: string): string =>
 	`c-${createHash("sha256").update(`${host}|${time}`).digest("hex").slice(0, 16)}`;
 
 /**
- * Retry policy for archive jobs, from Config (JOB_ATTEMPTS, JOB_BACKOFF_DELAY_MS,
- * JOB_WAIT_TIMEOUT_MS).
+ * Retry and retention policy for archive jobs, from Config (JOB_ATTEMPTS,
+ * JOB_BACKOFF_DELAY_MS, JOB_WAIT_TIMEOUT_MS, JOB_KEEP_*).
  *
  * With the defaults (3 attempts, 2000ms exponential backoff) the waits between
  * attempts total 0+2+4 = 6s; with each Wayback attempt capped at ~60s the
  * worst case is 3*60 + 6 = 186s, inside the 200s `waitTimeoutMs`. Raise
  * `waitTimeoutMs` if you raise the other two.
  */
-export interface JobRetrySettings {
+export interface JobSettings {
 	attempts: number;
 	backoffDelayMs: number;
 	/** Wall-clock timeout for a foreground caller's `waitUntilFinished`. */
 	waitTimeoutMs: number;
+	keepCompletedCount: number;
+	keepCompletedAgeSeconds: number;
+	keepFailedCount: number;
 }
 
 /**
  * Shared job options for all queue types (exact, crawl, chunk).
  *
- * `removeOnComplete: { count: 100, age: 3600 }` uses AGE-based retention
- * alongside count to prevent the `waitUntilFinished` hang race: with
- * count-only retention, a successful job purged from the ring buffer before
- * the second caller subscribes leaves `waitUntilFinished` hanging until
- * timeout. The 1h floor ensures recent completions are kept. Source: BullMQ
- * issue #85.
+ * `removeOnComplete` uses AGE-based retention alongside count to prevent the
+ * `waitUntilFinished` hang race: with count-only retention, a successful job
+ * purged from the ring buffer before the second caller subscribes leaves
+ * `waitUntilFinished` hanging until timeout. The age floor (default 1h) keeps
+ * recent completions. Source: BullMQ issue #85.
  */
-function buildBaseJobOpts({ attempts, backoffDelayMs }: JobRetrySettings) {
+function buildBaseJobOpts(s: JobSettings) {
 	return {
-		attempts,
-		backoff: { type: "exponential" as const, delay: backoffDelayMs },
-		removeOnComplete: { count: 100, age: 3600 },
-		removeOnFail: 1000,
+		attempts: s.attempts,
+		backoff: { type: "exponential" as const, delay: s.backoffDelayMs },
+		removeOnComplete: { count: s.keepCompletedCount, age: s.keepCompletedAgeSeconds },
+		removeOnFail: s.keepFailedCount,
 	} as const;
 }
 
@@ -101,9 +103,9 @@ export class ArchiveJobClient implements ArchiveJobClientPort {
 		private readonly logger: pino.Logger,
 		private readonly domainCrawlEnabled: boolean,
 		private readonly crawlJobPriority: number,
-		private readonly retry: JobRetrySettings,
+		private readonly jobSettings: JobSettings,
 	) {
-		this.baseJobOpts = buildBaseJobOpts(retry);
+		this.baseJobOpts = buildBaseJobOpts(jobSettings);
 	}
 
 	private readonly baseJobOpts: ReturnType<typeof buildBaseJobOpts>;
@@ -161,7 +163,7 @@ export class ArchiveJobClient implements ArchiveJobClientPort {
 		});
 
 		try {
-			await job.waitUntilFinished(this.exactEvents, this.retry.waitTimeoutMs);
+			await job.waitUntilFinished(this.exactEvents, this.jobSettings.waitTimeoutMs);
 		} finally {
 			if (onProgress) this.exactEvents.off("progress", progressHandler);
 		}

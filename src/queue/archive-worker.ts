@@ -36,6 +36,11 @@ export interface StartArchiveWorkersOpts {
 	crawlMaxDepth: number;
 	/** Max HTML pages to recurse into per crawl run (caps archive.org load). */
 	crawlMaxPages: number;
+	/** Lock duration for a domain-crawl seed job, ms (CRAWL_LOCK_DURATION_MS). */
+	crawlLockDurationMs: number;
+	/** Lifetime of a crawl run's Redis seen-set / page budget, seconds; a later
+	 *  re-crawl of the same (host, time) starts fresh (CRAWL_RUN_TTL_SECONDS). */
+	crawlRunTtlSeconds: number;
 	/** How the exact worker reacts to Wayback 429s; see RateLimitSettings. */
 	rateLimit: RateLimitSettings;
 }
@@ -66,10 +71,6 @@ export interface ArchiveWorkers {
 	crawl: Worker;
 }
 
-const CRAWL_LOCK_DURATION_MS = 120_000;
-// A crawl run's Redis seen-set / page-budget keys expire after this long so a
-// later re-crawl of the same (host, time) starts fresh.
-const CRAWL_RUN_TTL_S = 6 * 60 * 60;
 /**
  * Thrown when Wayback answered 429. The rate-limit guard classifies errors by
  * this type only — never by message text, which embeds the requested URL: a
@@ -194,6 +195,8 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 		redis,
 		crawlMaxDepth,
 		crawlMaxPages,
+		crawlLockDurationMs,
+		crawlRunTtlSeconds,
 		rateLimit,
 	} = opts;
 
@@ -213,7 +216,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 		if (!redis) return;
 		const countKey = `${bullmqPrefix}-crawl:count:${meta.rootHost}:${meta.rootTime}`;
 		const pageCount = await redis.incr(countKey);
-		if (pageCount === 1) await redis.expire(countKey, CRAWL_RUN_TTL_S);
+		if (pageCount === 1) await redis.expire(countKey, crawlRunTtlSeconds);
 		if (pageCount > crawlMaxPages) {
 			if (pageCount === crawlMaxPages + 1)
 				logger.info(
@@ -237,7 +240,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 				enqueued += 1;
 			}
 		}
-		if (enqueued > 0) await redis.expire(seenKey, CRAWL_RUN_TTL_S);
+		if (enqueued > 0) await redis.expire(seenKey, crawlRunTtlSeconds);
 		logger.info(
 			{ pageUrl, depth: meta.depth, found: links.length, enqueued, pageCount },
 			"[worker:crawl] recursed",
@@ -373,7 +376,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 				if (redis) {
 					const seenKey = `${bullmqPrefix}-crawl:seen:${host}:${time}`;
 					await redis.sadd(seenKey, rootUrl);
-					await redis.expire(seenKey, CRAWL_RUN_TTL_S);
+					await redis.expire(seenKey, crawlRunTtlSeconds);
 				}
 				await enqueueExactJob(rootUrl, time, { rootHost: host, rootTime: time, depth: 0 });
 				await emitProgress(job, QUEUE_CRAWL, "download_done", logger, { host, time, filesSeen: 1 });
@@ -389,7 +392,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 			concurrency: 1,
 			limiter,
 			prefix: bullmqPrefix,
-			lockDuration: CRAWL_LOCK_DURATION_MS,
+			lockDuration: crawlLockDurationMs,
 			stalledInterval: 30_000,
 			maxStalledCount: 2,
 		},
