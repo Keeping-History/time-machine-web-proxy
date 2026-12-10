@@ -14,11 +14,6 @@ const ROOT_VERSION = "v2";
 // the same directory as the destination so the rename is atomic on POSIX
 // (same filesystem, same mount point).
 const TMP_SUFFIX = ".tmp";
-// Tentative sentinel TTL: when the snapshot-resolver returns an indeterminate
-// result (CDX unreachable for every variant), the worker writes a short-lived
-// sentinel so the next request fails fast without burning another 47s on
-// BullMQ retries. After expiry the URL gets retried in case CDX has recovered.
-const TENTATIVE_NOT_FOUND_TTL_MS = 60 * 60 * 1000;
 // Per-URL subdir holding upstream Content-Type strings written by the direct
 // fetch path. Lives under <root>/.content-types/<sha-16> so a request for a
 // URL that happens to look like `/r/ci.tmctype` can't read the metadata.
@@ -60,7 +55,14 @@ export class CacheService {
 	private readonly writeInflight = new Map<string, Promise<void>>();
 
 	constructor(
-		private readonly config: Pick<Config, "cacheDir" | "cacheEnabled" | "notFoundTtlDays">,
+		/** `tentativeNotFoundTtlMs`: the worker writes a short-lived "tentative"
+		 *  not-found sentinel when a job gives up (fetch failing on its last
+		 *  attempt, or rate-limited too often), so the next request fails fast
+		 *  instead of queueing another job. After this TTL the URL is retried. */
+		private readonly config: Pick<
+			Config,
+			"cacheDir" | "cacheEnabled" | "notFoundTtlDays" | "tentativeNotFoundTtlMs"
+		>,
 		private readonly logger: pino.Logger,
 	) {}
 
@@ -190,10 +192,10 @@ export class CacheService {
 		try {
 			const stat = await fs.stat(tentativeSentinel);
 			const ageMs = Date.now() - stat.mtimeMs;
-			if (ageMs > TENTATIVE_NOT_FOUND_TTL_MS) {
+			if (ageMs > this.config.tentativeNotFoundTtlMs) {
 				await fs.unlink(tentativeSentinel);
 				this.logger.info(
-					{ sentinel: tentativeSentinel, ageMs, ttlMs: TENTATIVE_NOT_FOUND_TTL_MS },
+					{ sentinel: tentativeSentinel, ageMs, ttlMs: this.config.tentativeNotFoundTtlMs },
 					"[cache] tentative-sentinel-expired",
 				);
 				// Fall through to permanent sentinel check.

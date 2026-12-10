@@ -36,6 +36,29 @@ export interface StartArchiveWorkersOpts {
 	crawlMaxDepth: number;
 	/** Max HTML pages to recurse into per crawl run (caps archive.org load). */
 	crawlMaxPages: number;
+	/** How the exact worker reacts to Wayback 429s; see RateLimitSettings. */
+	rateLimit: RateLimitSettings;
+}
+
+/**
+ * On a 429 from the direct fetch path the whole exact queue pauses: Wayback is
+ * refusing this server, not one URL, so every queued job would hit the same
+ * wall. The pause starts at `pauseBaseMs` and doubles with each consecutive 429
+ * up to `pauseMaxMs`; any non-429 outcome resets it. (A fixed 1-minute pause
+ * re-probed a blocked Wayback ~120 times an hour and kept the block in place.)
+ *
+ * `Worker.RateLimitError` sends a job back to wait WITHOUT consuming an attempt
+ * (BullMQ only increments `attemptsStarted`), so the job's `attempts` option
+ * never ends a 429 loop. A job started `maxStarts` times while rate-limited is
+ * failed for good instead.
+ *
+ * Values come from Config (WAYBACK_429_PAUSE_BASE_MS, WAYBACK_429_PAUSE_MAX_MS,
+ * WAYBACK_429_MAX_STARTS).
+ */
+export interface RateLimitSettings {
+	pauseBaseMs: number;
+	pauseMaxMs: number;
+	maxStarts: number;
 }
 
 export interface ArchiveWorkers {
@@ -47,20 +70,6 @@ const CRAWL_LOCK_DURATION_MS = 120_000;
 // A crawl run's Redis seen-set / page-budget keys expire after this long so a
 // later re-crawl of the same (host, time) starts fresh.
 const CRAWL_RUN_TTL_S = 6 * 60 * 60;
-// On a 429 from the direct fetch path the whole exact queue pauses: Wayback is
-// refusing this server, not one URL, so every queued job would hit the same
-// wall. The pause starts at one minute and doubles with each consecutive 429
-// (1m, 2m, 4m … capped at 1h); any non-429 outcome resets it. A fixed 1-minute
-// pause re-probed a blocked Wayback ~120 times an hour, which kept the block in
-// place indefinitely.
-export const RATE_LIMIT_BASE_PAUSE_MS = 60_000;
-export const RATE_LIMIT_MAX_PAUSE_MS = 60 * 60_000;
-// `Worker.RateLimitError` sends a job back to wait WITHOUT consuming an attempt
-// (BullMQ only increments `attemptsStarted`), so the `attempts: 3` job option
-// never ends a 429 loop. A job that has been started this many times while
-// rate-limited is failed for good instead.
-export const RATE_LIMIT_MAX_STARTS = 5;
-
 /**
  * Thrown when Wayback answered 429. The rate-limit guard classifies errors by
  * this type only — never by message text, which embeds the requested URL: a
@@ -111,23 +120,30 @@ function failOnFallback(result: ResolvedResult, url: string, ts: string): never 
 }
 
 /** Pause before the next try after `consecutive` 429s in a row (1-based). */
-export function rateLimitPauseMs(consecutive: number): number {
+export function rateLimitPauseMs(
+	consecutive: number,
+	{ pauseBaseMs, pauseMaxMs }: Pick<RateLimitSettings, "pauseBaseMs" | "pauseMaxMs">,
+): number {
 	const doublings = Math.max(0, consecutive - 1);
-	return Math.min(RATE_LIMIT_MAX_PAUSE_MS, RATE_LIMIT_BASE_PAUSE_MS * 2 ** doublings);
+	return Math.min(pauseMaxMs, pauseBaseMs * 2 ** doublings);
 }
 
 /**
  * Builds the 429 handler for one worker. It runs `fn` and inspects what it
  * throws:
- * - a 429/rate-limit error pauses the queue (escalating, see above) and sends
- *   the job back to wait — unless the job has already been started
- *   RATE_LIMIT_MAX_STARTS times, in which case `onGiveUp` runs and the job
+ * - a 429/rate-limit error pauses the queue (escalating, see RateLimitSettings)
+ *   and sends the job back to wait — unless the job has already been started
+ *   `settings.maxStarts` times, in which case `onGiveUp` runs and the job
  *   fails with an UnrecoverableError (no further retries);
  * - any other error is re-thrown unchanged for BullMQ's normal retry policy.
  * The consecutive-429 count is shared by every job on the worker and resets as
  * soon as `fn` finishes without a 429.
  */
-function createRateLimitGuard(getWorker: () => Worker, logger: pino.Logger) {
+function createRateLimitGuard(
+	getWorker: () => Worker,
+	settings: RateLimitSettings,
+	logger: pino.Logger,
+) {
 	let consecutive429s = 0;
 	return async function applyRateLimit<T>(
 		job: Job,
@@ -146,7 +162,7 @@ function createRateLimitGuard(getWorker: () => Worker, logger: pino.Logger) {
 			const msg = err.message;
 			consecutive429s += 1;
 			const started = job.attemptsStarted ?? 0;
-			if (started >= RATE_LIMIT_MAX_STARTS) {
+			if (started >= settings.maxStarts) {
 				logger.warn(
 					{ jobId: job.id, attemptsStarted: started, consecutive429s },
 					"[worker:archive-exact] rate-limited too many times — giving up on job",
@@ -154,7 +170,7 @@ function createRateLimitGuard(getWorker: () => Worker, logger: pino.Logger) {
 				await onGiveUp();
 				throw new UnrecoverableError(`rate-limited by Wayback after ${started} tries: ${msg}`);
 			}
-			const pauseMs = rateLimitPauseMs(consecutive429s);
+			const pauseMs = rateLimitPauseMs(consecutive429s, settings);
 			logger.warn(
 				{ jobId: job.id, attemptsStarted: started, consecutive429s, pauseMs },
 				"[worker:archive-exact] rate-limited — pausing queue",
@@ -178,6 +194,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 		redis,
 		crawlMaxDepth,
 		crawlMaxPages,
+		rateLimit,
 	} = opts;
 
 	const limiter = { max: workerRateLimitPerSec, duration: 1000 };
@@ -230,7 +247,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 	// `let exact!: Worker` lets the processor closure reference the worker
 	// itself for `worker.rateLimit(...)`. Same pattern for crawl below.
 	let exact!: Worker;
-	const applyRateLimit = createRateLimitGuard(() => exact, logger);
+	const applyRateLimit = createRateLimitGuard(() => exact, rateLimit, logger);
 	exact = new Worker(
 		QUEUE_EXACT,
 		async (job) => {

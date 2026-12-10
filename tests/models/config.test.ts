@@ -446,3 +446,79 @@ describe("loadConfig() — out-of-range values rejected", () => {
 		});
 	});
 });
+
+// ─── Wayback 429 handling + job retry ─────────────────────────────────────────
+
+describe("loadConfig() — Wayback 429 handling and job retry", () => {
+	const VARS = {
+		WAYBACK_429_PAUSE_BASE_MS: undefined,
+		WAYBACK_429_PAUSE_MAX_MS: undefined,
+		WAYBACK_429_MAX_STARTS: undefined,
+		JOB_ATTEMPTS: undefined,
+		JOB_BACKOFF_DELAY_MS: undefined,
+		JOB_WAIT_TIMEOUT_MS: undefined,
+		TENTATIVE_NOT_FOUND_TTL_MS: undefined,
+	};
+
+	it("defaults match the previously hard-coded values", () => {
+		withEnv(VARS, () => {
+			const c = loadConfig();
+			expect(c.wayback429PauseBaseMs).toBe(60_000);
+			expect(c.wayback429PauseMaxMs).toBe(3_600_000);
+			expect(c.wayback429MaxStarts).toBe(5);
+			expect(c.jobAttempts).toBe(3);
+			expect(c.jobBackoffDelayMs).toBe(2_000);
+			expect(c.jobWaitTimeoutMs).toBe(200_000);
+			expect(c.tentativeNotFoundTtlMs).toBe(3_600_000);
+		});
+	});
+
+	it("reads every value from its env var", () => {
+		withEnv(
+			{
+				WAYBACK_429_PAUSE_BASE_MS: "30000",
+				WAYBACK_429_PAUSE_MAX_MS: "7200000",
+				WAYBACK_429_MAX_STARTS: "10",
+				JOB_ATTEMPTS: "5",
+				JOB_BACKOFF_DELAY_MS: "0",
+				JOB_WAIT_TIMEOUT_MS: "300000",
+				TENTATIVE_NOT_FOUND_TTL_MS: "600000",
+			},
+			() => {
+				const c = loadConfig();
+				expect(c.wayback429PauseBaseMs).toBe(30_000);
+				expect(c.wayback429PauseMaxMs).toBe(7_200_000);
+				expect(c.wayback429MaxStarts).toBe(10);
+				expect(c.jobAttempts).toBe(5);
+				expect(c.jobBackoffDelayMs).toBe(0);
+				expect(c.jobWaitTimeoutMs).toBe(300_000);
+				expect(c.tentativeNotFoundTtlMs).toBe(600_000);
+			},
+		);
+	});
+
+	it.each([
+		["WAYBACK_429_PAUSE_BASE_MS", "999"],
+		["WAYBACK_429_PAUSE_MAX_MS", "86400001"],
+		["WAYBACK_429_MAX_STARTS", "0"],
+		["JOB_ATTEMPTS", "21"],
+		["JOB_BACKOFF_DELAY_MS", "-1"],
+		["JOB_WAIT_TIMEOUT_MS", "abc"],
+		["TENTATIVE_NOT_FOUND_TTL_MS", "59999"],
+	])("%s=%s is rejected", (name, value) => {
+		withEnv({ ...VARS, [name]: value }, () => {
+			expect(() => loadConfig()).toThrow(new RegExp(name));
+		});
+	});
+
+	it("rejects a pause ceiling below the pause base", () => {
+		withEnv(
+			{ ...VARS, WAYBACK_429_PAUSE_BASE_MS: "120000", WAYBACK_429_PAUSE_MAX_MS: "60000" },
+			() => {
+				expect(() => loadConfig()).toThrow(
+					/WAYBACK_429_PAUSE_MAX_MS .* must be >= WAYBACK_429_PAUSE_BASE_MS/,
+				);
+			},
+		);
+	});
+});

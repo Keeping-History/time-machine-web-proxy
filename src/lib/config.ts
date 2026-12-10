@@ -66,6 +66,26 @@ export function loadConfig(): Config {
 	const proxyBase = process.env.PROXY_BASE_URL ?? `http://${hostname}:${port}`;
 	const proxyBaseHostname = new URL(proxyBase).hostname;
 
+	const wayback429PauseBaseMs = parseIntInRange(
+		process.env.WAYBACK_429_PAUSE_BASE_MS,
+		"WAYBACK_429_PAUSE_BASE_MS",
+		60_000,
+		1_000,
+		3_600_000,
+	);
+	const wayback429PauseMaxMs = parseIntInRange(
+		process.env.WAYBACK_429_PAUSE_MAX_MS,
+		"WAYBACK_429_PAUSE_MAX_MS",
+		3_600_000,
+		1_000,
+		86_400_000,
+	);
+	if (wayback429PauseMaxMs < wayback429PauseBaseMs) {
+		throw new Error(
+			`WAYBACK_429_PAUSE_MAX_MS (${wayback429PauseMaxMs}) must be >= WAYBACK_429_PAUSE_BASE_MS (${wayback429PauseBaseMs})`,
+		);
+	}
+
 	return {
 		port,
 		hostname,
@@ -177,6 +197,41 @@ export function loadConfig(): Config {
 			600_000,
 			1_000,
 			3_600_000,
+		),
+
+		// Wayback 429 handling (archive-exact worker)
+		wayback429PauseBaseMs,
+		wayback429PauseMaxMs,
+		wayback429MaxStarts: parseIntInRange(
+			process.env.WAYBACK_429_MAX_STARTS,
+			"WAYBACK_429_MAX_STARTS",
+			5,
+			1,
+			1_000,
+		),
+
+		// BullMQ job retry (non-429 failures)
+		jobAttempts: parseIntInRange(process.env.JOB_ATTEMPTS, "JOB_ATTEMPTS", 3, 1, 20),
+		jobBackoffDelayMs: parseIntInRange(
+			process.env.JOB_BACKOFF_DELAY_MS,
+			"JOB_BACKOFF_DELAY_MS",
+			2_000,
+			0,
+			600_000,
+		),
+		jobWaitTimeoutMs: parseIntInRange(
+			process.env.JOB_WAIT_TIMEOUT_MS,
+			"JOB_WAIT_TIMEOUT_MS",
+			200_000,
+			1_000,
+			3_600_000,
+		),
+		tentativeNotFoundTtlMs: parseIntInRange(
+			process.env.TENTATIVE_NOT_FOUND_TTL_MS,
+			"TENTATIVE_NOT_FOUND_TTL_MS",
+			3_600_000,
+			60_000,
+			604_800_000,
 		),
 
 		// Prewarm knobs

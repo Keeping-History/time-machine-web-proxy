@@ -74,9 +74,7 @@ import { discoverNavLinks, stripWaybackToolbar } from "../../src/lib/url-rewrite
 import {
 	type ArchiveDirectClient,
 	attachQueueLogger,
-	RATE_LIMIT_BASE_PAUSE_MS,
-	RATE_LIMIT_MAX_PAUSE_MS,
-	RATE_LIMIT_MAX_STARTS,
+	type RateLimitSettings,
 	rateLimitPauseMs,
 	startArchiveWorkers,
 } from "../../src/queue/archive-worker";
@@ -215,6 +213,9 @@ function makeCrawlJob(
 	};
 }
 
+// The production defaults (WAYBACK_429_* in lib/config.ts).
+const RATE_LIMIT: RateLimitSettings = { pauseBaseMs: 60_000, pauseMaxMs: 3_600_000, maxStarts: 5 };
+
 function baseOpts(
 	overrides: Record<string, unknown> = {},
 ): Parameters<typeof startArchiveWorkers>[0] {
@@ -233,6 +234,7 @@ function baseOpts(
 		redis: null,
 		crawlMaxDepth: 3,
 		crawlMaxPages: 1000,
+		rateLimit: RATE_LIMIT,
 		...overrides,
 	};
 }
@@ -572,10 +574,40 @@ describe("exact worker processor", () => {
 		expect(worker.rateLimit).toHaveBeenLastCalledWith(60_000);
 	});
 
-	it("caps the queue pause at RATE_LIMIT_MAX_PAUSE_MS", () => {
-		expect(rateLimitPauseMs(1)).toBe(RATE_LIMIT_BASE_PAUSE_MS);
-		expect(rateLimitPauseMs(2)).toBe(2 * RATE_LIMIT_BASE_PAUSE_MS);
-		expect(rateLimitPauseMs(50)).toBe(RATE_LIMIT_MAX_PAUSE_MS);
+	it("caps the queue pause at pauseMaxMs", () => {
+		expect(rateLimitPauseMs(1, RATE_LIMIT)).toBe(60_000);
+		expect(rateLimitPauseMs(2, RATE_LIMIT)).toBe(120_000);
+		expect(rateLimitPauseMs(50, RATE_LIMIT)).toBe(3_600_000);
+		expect(rateLimitPauseMs(3, { pauseBaseMs: 1_000, pauseMaxMs: 3_000 })).toBe(3_000);
+	});
+
+	it("uses the configured rate-limit settings (pause base and max starts)", async () => {
+		const cache = makeCache();
+		const directClient: ArchiveDirectClient = {
+			fetchAtRequestedTime: jest.fn(async () => ({
+				outcome: "fallback" as const,
+				reason: "http-429",
+			})),
+			fetchAtResolvedTime: jest.fn(),
+		};
+		startArchiveWorkers(
+			baseOpts({
+				cache,
+				directClient,
+				rateLimit: { pauseBaseMs: 5_000, pauseMaxMs: 20_000, maxStarts: 2 },
+			}),
+		);
+		const worker = findWorker(QUEUE_EXACT);
+		const job = (attemptsStarted: number) => ({
+			...makeJob(`j-cfg-${attemptsStarted}`, { url: "https://example.com/", time: "20200101000000" }),
+			attemptsStarted,
+		});
+
+		await expect(worker.processor(job(1))).rejects.toThrow("RateLimitError");
+		expect(worker.rateLimit).toHaveBeenCalledWith(5_000);
+		const err = await worker.processor(job(2)).catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(UnrecoverableError);
+		expect(cache.writeTentativeNotFoundSentinel).toHaveBeenCalledTimes(1);
 	});
 
 	it("fails a job for good (UnrecoverableError + tentative sentinel) once it has been started RATE_LIMIT_MAX_STARTS times while rate-limited", async () => {
@@ -591,7 +623,7 @@ describe("exact worker processor", () => {
 		const worker = findWorker(QUEUE_EXACT);
 		const job = {
 			...makeJob("j-429-cap", { url: "https://example.com/", time: "20200101000000" }),
-			attemptsStarted: RATE_LIMIT_MAX_STARTS,
+			attemptsStarted: RATE_LIMIT.maxStarts,
 			attemptsMade: 0,
 			opts: { attempts: 3 },
 		};

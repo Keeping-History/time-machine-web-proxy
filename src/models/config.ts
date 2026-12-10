@@ -63,6 +63,30 @@ export interface Config {
 	/** Maximum cooldown after consecutive HALF_OPEN probe failures, ms. Env: DIRECT_FETCH_BLOCKED_MAX_MS (default 600000, 1000-3600000). */
 	directFetchBlockedMaxMs: number;
 
+	// — Wayback 429 handling (archive-exact worker) —
+	/** Queue pause after the first consecutive Wayback 429, ms; doubles with each
+	 *  further consecutive 429. Env: WAYBACK_429_PAUSE_BASE_MS (default 60000, 1000-3600000). */
+	wayback429PauseBaseMs: number;
+	/** Ceiling for the doubling 429 pause, ms. Must be >= the base.
+	 *  Env: WAYBACK_429_PAUSE_MAX_MS (default 3600000, 1000-86400000). */
+	wayback429PauseMaxMs: number;
+	/** A job started this many times while rate-limited is failed for good.
+	 *  Env: WAYBACK_429_MAX_STARTS (default 5, 1-1000). */
+	wayback429MaxStarts: number;
+
+	// — BullMQ job retry (non-429 failures) —
+	/** Attempts per archive job before it fails. Env: JOB_ATTEMPTS (default 3, 1-20). */
+	jobAttempts: number;
+	/** Initial exponential-backoff delay between attempts, ms.
+	 *  Env: JOB_BACKOFF_DELAY_MS (default 2000, 0-600000). */
+	jobBackoffDelayMs: number;
+	/** How long a foreground request waits for its archive job, ms.
+	 *  Env: JOB_WAIT_TIMEOUT_MS (default 200000, 1000-3600000). */
+	jobWaitTimeoutMs: number;
+	/** Lifetime of the tentative not-found sentinel written when a job gives up,
+	 *  ms. Env: TENTATIVE_NOT_FOUND_TTL_MS (default 3600000, 60000-604800000). */
+	tentativeNotFoundTtlMs: number;
+
 	// — Prewarm knobs —
 	/** Whether to prewarm asset URLs discovered during crawl. Env: PREWARM_ENABLED (default true). */
 	prewarmEnabled: boolean;

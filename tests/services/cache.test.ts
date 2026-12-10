@@ -26,7 +26,10 @@ import { CacheService } from "../../src/services/cache";
 const logger = pino({ level: "silent" });
 
 const makeService = (cacheEnabled = true, notFoundTtlDays = 30) =>
-	new CacheService({ cacheDir: "/tmp/cache", cacheEnabled, notFoundTtlDays }, logger);
+	new CacheService(
+		{ cacheDir: "/tmp/cache", cacheEnabled, notFoundTtlDays, tentativeNotFoundTtlMs: 3_600_000 },
+		logger,
+	);
 
 const mockFs = fs as jest.Mocked<typeof fs>;
 
