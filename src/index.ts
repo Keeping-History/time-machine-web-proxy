@@ -6,6 +6,7 @@
 
 import { ensureCacheDir, loadConfig, validateConfig } from "./lib/config";
 import { Dependencies } from "./lib/dependencies";
+import { loadEnvFileIfRequested } from "./lib/env-file";
 import { createLogger, logger as bootErrorLogger } from "./lib/logger";
 import { installOutboundProxy } from "./lib/outbound-proxy";
 import { installProcessErrorHandlers } from "./lib/process-error-handlers";
@@ -17,6 +18,9 @@ import { TimeMachineService } from "./services/time-machine";
 installProcessErrorHandlers(bootErrorLogger);
 
 async function main(): Promise<void> {
+	// Optional `.env`-style file (ENV_FILE=<path> or --dotenv=<path>), merged
+	// into process.env before anything reads it. Real env vars win over the file.
+	const envFile = loadEnvFileIfRequested();
 	const config = loadConfig();
 	ensureCacheDir(config.cacheDir);
 
@@ -28,6 +32,14 @@ async function main(): Promise<void> {
 	// complete (and throw if all proxies are unreachable) before we go further.
 	const bootLogger = createLogger();
 	validateConfig(config, bootLogger);
+	if (envFile.status === "loaded") {
+		bootLogger.info({ envFile: envFile.path, keys: envFile.keys }, "[config] loaded env file");
+	} else if (envFile.status === "unreadable") {
+		bootLogger.warn(
+			{ envFile: envFile.path, reason: envFile.reason },
+			"[config] env file exists but could not be read — continuing without it",
+		);
+	}
 	const outboundProxy = await installOutboundProxy(config, bootLogger);
 
 	const dependencies = new Dependencies(config, outboundProxy);
