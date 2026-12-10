@@ -7,6 +7,7 @@
 import { Readable } from "node:stream";
 import type pino from "pino";
 import { WaybackDirectClient } from "../../src/clients/wayback-direct-client";
+import { WAYBACK_USER_AGENT } from "../../src/lib/user-agent";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -103,6 +104,19 @@ describe("WaybackDirectClient.fetchAtResolvedTime", () => {
 			"https://web.archive.org/web/20200615120000id_/http://example.com/page",
 			expect.objectContaining({ redirect: "follow" }),
 		);
+	});
+
+	it("identifies itself with a descriptive User-Agent (not undici's default 'node')", async () => {
+		globalThis.fetch = jest.fn(async () => makeFetchResponse({ status: 200, body: "" }));
+		const client = makeClient({ ratePerSecond: 1000, burst: 1000 });
+		await client.fetchAtResolvedTime("http://example.com/", "20200615120000");
+		await client.fetchAtRequestedTime("http://example.com/", "20200615120000");
+		const calls = (globalThis.fetch as jest.Mock).mock.calls;
+		expect(calls).toHaveLength(2);
+		for (const [, init] of calls) {
+			expect(init.headers).toEqual({ "user-agent": WAYBACK_USER_AGENT });
+		}
+		expect(WAYBACK_USER_AGENT).toMatch(/^TimeMachineWebProxy\/\S+ \(\+https:\/\//);
 	});
 
 	it("returns not_found on HTTP 404", async () => {

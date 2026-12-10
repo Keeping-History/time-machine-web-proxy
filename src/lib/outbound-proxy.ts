@@ -2,6 +2,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import type pino from "pino";
 import { Agent, Dispatcher, Pool, ProxyAgent, request, setGlobalDispatcher } from "undici";
 import type { Config, OutboundProxyChooser } from "../models/config";
+import { WAYBACK_USER_AGENT } from "./user-agent";
 
 type ProxyConfig = Pick<
 	Config,
@@ -206,6 +207,7 @@ async function probeAgent(host: string, agent: Dispatcher): Promise<ProbeResult>
 		const res = await request(PROBE_URL, {
 			dispatcher: agent,
 			method: "GET",
+			headers: { "user-agent": WAYBACK_USER_AGENT },
 			headersTimeout: PROBE_TIMEOUT_MS,
 			bodyTimeout: PROBE_TIMEOUT_MS,
 		});

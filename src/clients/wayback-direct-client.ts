@@ -3,6 +3,7 @@ import type pino from "pino";
 import { TIMESTAMP_RE } from "../lib/archive-time";
 import { describeFetchError } from "../lib/errors";
 import { logger as defaultLogger } from "../lib/logger";
+import { WAYBACK_USER_AGENT } from "../lib/user-agent";
 const RESOLVED_TIME_RE = /\/web\/(\d{14})id_\//;
 const WAYBACK_BASE = "https://web.archive.org/web";
 
@@ -269,6 +270,7 @@ export class WaybackDirectClient {
 		try {
 			res = await globalThis.fetch(archiveUrl, {
 				redirect: "follow",
+				headers: { "user-agent": WAYBACK_USER_AGENT },
 				signal: AbortSignal.timeout(this.timeoutMs),
 			});
 		} catch (e) {
@@ -339,6 +341,7 @@ export class WaybackDirectClient {
 		try {
 			res = await globalThis.fetch(archiveUrl, {
 				redirect: "follow",
+				headers: { "user-agent": WAYBACK_USER_AGENT },
 				signal: AbortSignal.timeout(this.timeoutMs),
 			});
 		} catch (e) {
