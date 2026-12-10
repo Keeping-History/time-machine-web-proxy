@@ -19,30 +19,41 @@ const crawlJobId = (host: string, time: string): string =>
 	`c-${createHash("sha256").update(`${host}|${time}`).digest("hex").slice(0, 16)}`;
 
 /**
- * Shared job options for all queue types (exact, crawl, chunk).
+ * Retry and retention policy for archive jobs, from Config (JOB_ATTEMPTS,
+ * JOB_BACKOFF_DELAY_MS, JOB_WAIT_TIMEOUT_MS, JOB_KEEP_*).
  *
- * - `attempts: 3` + exponential backoff (delay 2000) → between-attempt waits
- *   of 0+2+4 = 6s; with each Wayback attempt capped at ~60s, worst-case
- *   wall-clock = 3*60 + 6 = 186s, leaving 14s slack under WAIT_TIMEOUT_MS.
- * - `removeOnComplete: { count: 100, age: 3600 }` uses AGE-based retention
- *   alongside count to prevent the `waitUntilFinished` hang race: with
- *   count-only retention, a successful job purged from the ring buffer
- *   before the second caller subscribes leaves `waitUntilFinished` hanging
- *   until timeout. The 1h floor ensures recent completions are kept.
- *   Source: BullMQ issue #85.
+ * With the defaults (3 attempts, 2000ms exponential backoff) the waits between
+ * attempts total 0+2+4 = 6s; with each Wayback attempt capped at ~60s the
+ * worst case is 3*60 + 6 = 186s, inside the 200s `waitTimeoutMs`. Raise
+ * `waitTimeoutMs` if you raise the other two.
  */
-const BASE_JOB_OPTS = {
-	attempts: 3,
-	backoff: { type: "exponential" as const, delay: 2000 },
-	removeOnComplete: { count: 100, age: 3600 },
-	removeOnFail: 1000,
-} as const;
+export interface JobSettings {
+	attempts: number;
+	backoffDelayMs: number;
+	/** Wall-clock timeout for a foreground caller's `waitUntilFinished`. */
+	waitTimeoutMs: number;
+	keepCompletedCount: number;
+	keepCompletedAgeSeconds: number;
+	keepFailedCount: number;
+}
 
 /**
- * Wall-clock timeout for `waitUntilFinished`. Covers the worst-case retry
- * chain (see BASE_JOB_OPTS) with a 14s margin.
+ * Shared job options for all queue types (exact, crawl, chunk).
+ *
+ * `removeOnComplete` uses AGE-based retention alongside count to prevent the
+ * `waitUntilFinished` hang race: with count-only retention, a successful job
+ * purged from the ring buffer before the second caller subscribes leaves
+ * `waitUntilFinished` hanging until timeout. The age floor (default 1h) keeps
+ * recent completions. Source: BullMQ issue #85.
  */
-const WAIT_TIMEOUT_MS = 200_000;
+function buildBaseJobOpts(s: JobSettings) {
+	return {
+		attempts: s.attempts,
+		backoff: { type: "exponential" as const, delay: s.backoffDelayMs },
+		removeOnComplete: { count: s.keepCompletedCount, age: s.keepCompletedAgeSeconds },
+		removeOnFail: s.keepFailedCount,
+	} as const;
+}
 
 /**
  * Top priority for real-time (foreground) exact jobs. BullMQ orders by
@@ -92,7 +103,12 @@ export class ArchiveJobClient implements ArchiveJobClientPort {
 		private readonly logger: pino.Logger,
 		private readonly domainCrawlEnabled: boolean,
 		private readonly crawlJobPriority: number,
-	) {}
+		private readonly jobSettings: JobSettings,
+	) {
+		this.baseJobOpts = buildBaseJobOpts(jobSettings);
+	}
+
+	private readonly baseJobOpts: ReturnType<typeof buildBaseJobOpts>;
 
 	async enqueueExactAndWait(
 		url: string,
@@ -103,7 +119,7 @@ export class ArchiveJobClient implements ArchiveJobClientPort {
 		const job = await this.exactQueue.add(
 			"exact",
 			{ url, time },
-			{ ...BASE_JOB_OPTS, jobId, priority: FOREGROUND_PRIORITY },
+			{ ...this.baseJobOpts, jobId, priority: FOREGROUND_PRIORITY },
 		);
 
 		this.logger.debug(
@@ -147,7 +163,7 @@ export class ArchiveJobClient implements ArchiveJobClientPort {
 		});
 
 		try {
-			await job.waitUntilFinished(this.exactEvents, WAIT_TIMEOUT_MS);
+			await job.waitUntilFinished(this.exactEvents, this.jobSettings.waitTimeoutMs);
 		} finally {
 			if (onProgress) this.exactEvents.off("progress", progressHandler);
 		}
@@ -160,8 +176,8 @@ export class ArchiveJobClient implements ArchiveJobClientPort {
 		// backlog cannot starve real-time (foreground) requests. A plain
 		// fire-and-forget exact (no crawl provenance) stays unprioritized.
 		const opts = crawl
-			? { ...BASE_JOB_OPTS, jobId, priority: this.crawlJobPriority }
-			: { ...BASE_JOB_OPTS, jobId };
+			? { ...this.baseJobOpts, jobId, priority: this.crawlJobPriority }
+			: { ...this.baseJobOpts, jobId };
 		await this.exactQueue.add("exact", data, opts);
 		this.logger.debug(
 			{ jobId, url, time, crawlDepth: crawl?.depth, priority: crawl ? this.crawlJobPriority : undefined },
@@ -172,7 +188,7 @@ export class ArchiveJobClient implements ArchiveJobClientPort {
 	async enqueueDomainCrawl(host: string, time: string): Promise<void> {
 		if (!this.domainCrawlEnabled) return;
 		const jobId = crawlJobId(host, time);
-		await this.crawlQueue.add("crawl", { host, time }, { ...BASE_JOB_OPTS, jobId });
+		await this.crawlQueue.add("crawl", { host, time }, { ...this.baseJobOpts, jobId });
 		this.logger.debug({ jobId, host, time }, "[archive-job-client] enqueued crawl");
 	}
 }

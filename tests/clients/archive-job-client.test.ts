@@ -89,6 +89,7 @@ function makeClient(
 		domainCrawlEnabled?: boolean;
 		crawlJobPriority?: number;
 		logger?: pino.Logger;
+		jobSettings?: ConstructorParameters<typeof ArchiveJobClient>[6];
 	} = {},
 ): {
 	client: ArchiveJobClient;
@@ -112,6 +113,14 @@ function makeClient(
 		logger,
 		domainCrawlEnabled,
 		crawlJobPriority,
+		overrides.jobSettings ?? {
+			attempts: 3,
+			backoffDelayMs: 2000,
+			waitTimeoutMs: 200_000,
+			keepCompletedCount: 100,
+			keepCompletedAgeSeconds: 3600,
+			keepFailedCount: 1000,
+		},
 	);
 	return { client, exactQueue, crawlQueue, exactEvents, logger };
 }
@@ -200,7 +209,30 @@ describe("ArchiveJobClient.enqueueExactAndWait", () => {
 		await expect(client.enqueueExactAndWait(TARGET_URL, TIME)).rejects.toThrow("job failed");
 	});
 
-	it("invokes waitUntilFinished with the exactEvents instance and the WAIT_TIMEOUT_MS (200_000)", async () => {
+	it("uses the configured job settings (JOB_ATTEMPTS, JOB_BACKOFF_DELAY_MS, JOB_WAIT_TIMEOUT_MS, JOB_KEEP_*)", async () => {
+		const job: FakeJob = makeFakeJob("e-cfg");
+		const exactQueue: FakeQueue = { add: jest.fn().mockResolvedValue(job) };
+		const { client, exactEvents } = makeClient({
+			exactQueue,
+			jobSettings: {
+				attempts: 7,
+				backoffDelayMs: 500,
+				waitTimeoutMs: 45_000,
+				keepCompletedCount: 5,
+				keepCompletedAgeSeconds: 120,
+				keepFailedCount: 0,
+			},
+		});
+		await client.enqueueExactAndWait(TARGET_URL, TIME);
+		const [, , opts] = exactQueue.add.mock.calls[0] as AddArgs;
+		expect(opts.attempts).toBe(7);
+		expect(opts.backoff).toEqual({ type: "exponential", delay: 500 });
+		expect(opts.removeOnComplete).toEqual({ count: 5, age: 120 });
+		expect(opts.removeOnFail).toBe(0);
+		expect(job.waitUntilFinished).toHaveBeenCalledWith(exactEvents, 45_000);
+	});
+
+	it("invokes waitUntilFinished with the exactEvents instance and the default wait timeout (200_000)", async () => {
 		const job: FakeJob = makeFakeJob("e-xyz");
 		const exactQueue: FakeQueue = { add: jest.fn().mockResolvedValue(job) };
 		const { client, exactEvents } = makeClient({ exactQueue });

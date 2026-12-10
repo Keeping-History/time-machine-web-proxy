@@ -51,6 +51,22 @@ const config: Config = {
 	directFetchHttp2Enabled: true,
 	directFetchBlockedBaseMs: 5_000,
 	directFetchBlockedMaxMs: 600_000,
+	wayback429PauseBaseMs: 60_000,
+	wayback429PauseMaxMs: 3_600_000,
+	wayback429MaxStarts: 5,
+	jobAttempts: 3,
+	jobBackoffDelayMs: 2_000,
+	jobWaitTimeoutMs: 200_000,
+	tentativeNotFoundTtlMs: 3_600_000,
+	jobKeepCompletedCount: 100,
+	jobKeepCompletedAgeSeconds: 3_600,
+	jobKeepFailedCount: 1_000,
+	crawlLockDurationMs: 120_000,
+	crawlRunTtlSeconds: 21_600,
+	hostBudgetTtlSeconds: 86_400,
+	maxRedirectHops: 5,
+	blocklistReloadIntervalMs: 60_000,
+	outboundProxyProbeTimeoutMs: 30_000,
 	prewarmEnabled: true,
 	prewarmMaxAssetsPerPage: 100,
 	notFoundTtlDays: 30,
@@ -1147,7 +1163,7 @@ describe("resolveFollowingRedirects", () => {
 		validator?: Partial<HandlerDeps["validator"]>,
 	): HandlerDeps =>
 		({
-			config: { whitelistHosts: ["*"] } as Config,
+			config: { whitelistHosts: ["*"], maxRedirectHops: 5 } as Config,
 			proxy: { fetch: fetchImpl } as unknown as ProxyService,
 			cache: {} as CacheService,
 			validator: {
@@ -1184,6 +1200,23 @@ describe("resolveFollowingRedirects", () => {
 		expect(result.redirect).toBeDefined();
 		// 1 initial + MAX_REDIRECT_HOPS follows = 6 fetches.
 		expect(fetchImpl).toHaveBeenCalledTimes(6);
+	});
+
+	it("honours a configured maxRedirectHops", async () => {
+		let n = 0;
+		const fetchImpl = jest.fn().mockImplementation(() =>
+			Promise.resolve(redirectTo(`http://a.com/${n}`, `http://a.com/${++n}`)),
+		);
+		const deps = {
+			...makeDeps(fetchImpl),
+			config: { whitelistHosts: ["*"], maxRedirectHops: 2 } as Config,
+		};
+
+		const result = await resolveFollowingRedirects(deps, "http://a.com/0", "20010912000000");
+
+		expect(result.redirect).toBeDefined();
+		// 1 initial + 2 follows.
+		expect(fetchImpl).toHaveBeenCalledTimes(3);
 	});
 
 	it("stops on a redirect loop and returns the stub", async () => {

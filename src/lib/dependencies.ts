@@ -123,6 +123,14 @@ export class Dependencies {
 			logger,
 			config.domainCrawlEnabled,
 			config.crawlJobPriority,
+			{
+				attempts: config.jobAttempts,
+				backoffDelayMs: config.jobBackoffDelayMs,
+				waitTimeoutMs: config.jobWaitTimeoutMs,
+				keepCompletedCount: config.jobKeepCompletedCount,
+				keepCompletedAgeSeconds: config.jobKeepCompletedAgeSeconds,
+				keepFailedCount: config.jobKeepFailedCount,
+			},
 		);
 		const workers = startArchiveWorkers({
 			connection: redis,
@@ -136,8 +144,15 @@ export class Dependencies {
 			redis,
 			crawlMaxDepth: config.crawlMaxDepth,
 			crawlMaxPages: config.crawlMaxPages,
+			crawlLockDurationMs: config.crawlLockDurationMs,
+			crawlRunTtlSeconds: config.crawlRunTtlSeconds,
+			rateLimit: {
+				pauseBaseMs: config.wayback429PauseBaseMs,
+				pauseMaxMs: config.wayback429PauseMaxMs,
+				maxStarts: config.wayback429MaxStarts,
+			},
 		});
-		const blocklist = new BlocklistService(config.cacheDir, logger);
+		const blocklist = new BlocklistService(config.cacheDir, logger, config.blocklistReloadIntervalMs);
 		const proxy = new ProxyService(
 			cache,
 			archiveJobClient,

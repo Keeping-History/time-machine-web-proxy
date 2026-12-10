@@ -2,6 +2,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import type pino from "pino";
 import { Agent, Dispatcher, Pool, ProxyAgent, request, setGlobalDispatcher } from "undici";
 import type { Config, OutboundProxyChooser } from "../models/config";
+import { WAYBACK_USER_AGENT } from "./user-agent";
 
 type ProxyConfig = Pick<
 	Config,
@@ -14,6 +15,7 @@ type ProxyConfig = Pick<
 	| "directFetchPoolKeepaliveMs"
 	| "directFetchPoolMaxConcurrentStreams"
 	| "directFetchHttp2Enabled"
+	| "outboundProxyProbeTimeoutMs"
 >;
 
 const WAYBACK_ORIGIN = "https://web.archive.org";
@@ -31,9 +33,6 @@ function buildPoolOpts(cfg: ProxyConfig): Pool.Options {
  * real workload target so a successful probe implies the proxy can reach
  * Wayback. Not configurable on purpose — keep one knob, the cooldown. */
 export const PROBE_URL = "https://web.archive.org/";
-
-/** Hard per-probe timeout — applied separately to headers and body. */
-export const PROBE_TIMEOUT_MS = 30_000;
 
 /** HTTP status codes from the proxy that indicate the proxy itself (or its
  * auth path / upstream gateway) is unhealthy. 407 = bad credentials.
@@ -53,7 +52,7 @@ export const PROXY_ERROR_STATUS = new Set([407, 502, 503, 504]);
  * Behavior:
  *   - 0 URLs: no-op.
  *   - 1+ URLs: build a ProxyAgent for each, probe each in parallel against
- *     `PROBE_URL` with `PROBE_TIMEOUT_MS`, then install a RotatingProxyDispatcher.
+ *     `PROBE_URL` with `outboundProxyProbeTimeoutMs`, then install a RotatingProxyDispatcher.
  *     If EVERY probe fails, throw. If some fail, install with the failed agents
  *     starting in cooldown (they will be re-probed automatically).
  *
@@ -101,7 +100,9 @@ export async function installOutboundProxy(
 		agent: new ProxyAgent({ uri: u.value, ...poolOpts }),
 	}));
 
-	const probeResults = await Promise.all(built.map((b) => probeAgent(b.host, b.agent)));
+	const probeResults = await Promise.all(
+		built.map((b) => probeAgent(b.host, b.agent, cfg.outboundProxyProbeTimeoutMs)),
+	);
 
 	for (const r of probeResults) {
 		if (r.ok) {
@@ -135,6 +136,7 @@ export async function installOutboundProxy(
 
 	const rotator = new RotatingProxyDispatcher(built, cfg.outboundProxyChooser, {
 		baseCooldownMs: cfg.outboundProxyCooldownMs,
+		probeTimeoutMs: cfg.outboundProxyProbeTimeoutMs,
 		logger,
 	});
 
@@ -201,13 +203,19 @@ type ProbeResult =
  * mismatch). Any other status (including 5xx) returned via the proxy counts
  * as success because we know the proxy responded.
  */
-async function probeAgent(host: string, agent: Dispatcher): Promise<ProbeResult> {
+/** `timeoutMs` applies separately to headers and body (OUTBOUND_PROXY_PROBE_TIMEOUT_MS). */
+async function probeAgent(
+	host: string,
+	agent: Dispatcher,
+	timeoutMs: number,
+): Promise<ProbeResult> {
 	try {
 		const res = await request(PROBE_URL, {
 			dispatcher: agent,
 			method: "GET",
-			headersTimeout: PROBE_TIMEOUT_MS,
-			bodyTimeout: PROBE_TIMEOUT_MS,
+			headers: { "user-agent": WAYBACK_USER_AGENT },
+			headersTimeout: timeoutMs,
+			bodyTimeout: timeoutMs,
 		});
 		// Drain body to release the connection; ignore drain failures because
 		// headers already came back — proxy is functioning at the transport layer.
@@ -239,6 +247,8 @@ interface ProxyEntry {
 
 interface RotatorOptions {
 	baseCooldownMs: number;
+	/** Per-probe timeout for re-probes, ms (OUTBOUND_PROXY_PROBE_TIMEOUT_MS). */
+	probeTimeoutMs: number;
 	logger: pino.Logger;
 }
 
@@ -271,6 +281,7 @@ export class RotatingProxyDispatcher extends Dispatcher {
 	#mode: OutboundProxyChooser;
 	#idx = 0;
 	#baseCooldownMs: number;
+	#probeTimeoutMs: number;
 	#logger: pino.Logger;
 	#closed = false;
 
@@ -292,6 +303,7 @@ export class RotatingProxyDispatcher extends Dispatcher {
 		}));
 		this.#mode = mode;
 		this.#baseCooldownMs = opts.baseCooldownMs;
+		this.#probeTimeoutMs = opts.probeTimeoutMs;
 		this.#logger = opts.logger;
 	}
 
@@ -454,7 +466,7 @@ export class RotatingProxyDispatcher extends Dispatcher {
 			{ host: entry.host, target: PROBE_URL },
 			"[outbound-proxy] attempting to restore proxy to rotation",
 		);
-		const result = await probeAgent(entry.host, entry.agent);
+		const result = await probeAgent(entry.host, entry.agent, this.#probeTimeoutMs);
 		if (this.#closed) return;
 		if (result.ok) {
 			entry.cooldownExpiresAt = null;

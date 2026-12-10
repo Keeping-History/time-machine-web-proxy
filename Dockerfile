@@ -6,7 +6,9 @@ RUN npm install -g corepack@latest && corepack enable && corepack prepare pnpm@1
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN pnpm install --frozen-lockfile
 COPY src/ ./src/
-RUN pnpm run build
+# Commit baked into the Wayback User-Agent (src/lib/user-agent.ts); CI passes it.
+ARG GIT_SHA=
+RUN GIT_SHA="$GIT_SHA" pnpm run build
 
 FROM node:22-bookworm-slim
 

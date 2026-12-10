@@ -45,6 +45,7 @@ const baseConfig = {
 	domainCrawlEnabled: true,
 	prewarmEnabled: true,
 	prewarmMaxAssetsPerPage: 100,
+	hostBudgetTtlSeconds: 86_400,
 } as unknown as Config;
 
 const makeCache = (lookupImpl?: jest.Mock): jest.Mocked<CacheService> =>
@@ -729,6 +730,27 @@ describe("ProxyService.fetch — domain crawl fire-and-forget", () => {
 
 		expect(client.enqueueDomainCrawl).toHaveBeenCalledWith("example.com", TIME);
 		expect(redis.set).toHaveBeenCalledWith("tm-budget:crawl:example.com", "1", "EX", 86_400, "NX");
+	});
+
+	it("uses the configured hostBudgetTtlSeconds for the crawl budget key", async () => {
+		const lookup = jest
+			.fn<Promise<CacheHit | null>, [string, string]>()
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce(htmlHit);
+		mockedReadFile.mockResolvedValue(Buffer.from(PLAIN_HTML_BODY));
+		const redis = makeRedis("OK");
+		const svc = new ProxyService(
+			makeCache(lookup),
+			makeClient(),
+			logger,
+			{ ...baseConfig, whitelistHosts: ["example.com"], hostBudgetTtlSeconds: 600 },
+			redis as unknown as import("ioredis").default,
+		);
+
+		await svc.fetch(TARGET_HTML_URL, TIME);
+		await new Promise((r) => setImmediate(r));
+
+		expect(redis.set).toHaveBeenCalledWith("tm-budget:crawl:example.com", "1", "EX", 600, "NX");
 	});
 
 	it("does NOT fire crawl on cache HIT", async () => {

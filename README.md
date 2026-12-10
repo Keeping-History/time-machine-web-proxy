@@ -39,6 +39,8 @@ The proxy listens on port `8765` by default.
 
 ## Environment Variables
 
+Any of these can also come from a `.env`-style file. Name it with `ENV_FILE=<path>` or `node timemachine.js --dotenv=<path>` (the flag wins if both are given). Values already set in the real environment take precedence over the file. If a file is named but does not exist, startup fails; if it exists but cannot be read, the server logs a warning and continues without it. With neither set, no file is loaded.
+
 | Variable | Default | Description |
 |---|---|---|
 | `TIMEMACHINE_PORT` | `8765` | Port the server listens on |
@@ -59,6 +61,22 @@ The proxy listens on port `8765` by default.
 | `DOWNLOADER_THREADS_COUNT` | `3` | `wayback-machine-downloader` internal threads per job |
 | `CRAWL_MAX_CDX_PAGES` | `50` | CDX preflight cap. At default (50 pages × ~3000 URLs/page) ≈ 150k URLs per crawl. |
 | `CRAWL_JOB_PRIORITY` | `10` | BullMQ priority for crawl-derived jobs (lower = higher priority). Foreground exact requests stay at `1`, so crawls never starve live traffic. Valid range `2`–`2097152`. |
+| `WAYBACK_429_PAUSE_BASE_MS` | `60000` | When Wayback answers 429, the whole archive queue pauses for this long. Each further consecutive 429 doubles the pause; any non-429 response resets it. Range `1000`–`3600000`. |
+| `WAYBACK_429_PAUSE_MAX_MS` | `3600000` | Ceiling for the doubling 429 pause. Must be ≥ `WAYBACK_429_PAUSE_BASE_MS`. Range `1000`–`86400000`. |
+| `WAYBACK_429_MAX_STARTS` | `5` | A job that has been started this many times while rate-limited is failed for good (429 retries don't count as BullMQ attempts, so `JOB_ATTEMPTS` can't end them). Range `1`–`1000`. |
+| `JOB_ATTEMPTS` | `3` | BullMQ attempts per archive job for non-429 failures. Range `1`–`20`. |
+| `JOB_BACKOFF_DELAY_MS` | `2000` | Initial exponential backoff between those attempts. Range `0`–`600000`. |
+| `JOB_WAIT_TIMEOUT_MS` | `200000` | How long a foreground request waits for its archive job. Keep it above the worst-case retry chain (attempts × fetch timeout + backoff). Range `1000`–`3600000`. |
+| `TENTATIVE_NOT_FOUND_TTL_MS` | `3600000` | Lifetime of the short "tentative not-found" marker written when a job gives up, so repeat requests fail fast instead of queueing again. Range `60000`–`604800000`. |
+| `JOB_KEEP_COMPLETED_COUNT` | `100` | BullMQ keeps at most this many completed jobs. Range `1`–`100000`. |
+| `JOB_KEEP_COMPLETED_AGE_SECONDS` | `3600` | …and keeps every completed job at least this long, so a second request for the same page can still see the result. Range `60`–`604800`. |
+| `JOB_KEEP_FAILED_COUNT` | `1000` | BullMQ keeps at most this many failed jobs (for Bull Board / debugging). Range `0`–`1000000`. |
+| `CRAWL_LOCK_DURATION_MS` | `120000` | Lock duration for a domain-crawl seed job. Range `10000`–`3600000`. |
+| `CRAWL_RUN_TTL_SECONDS` | `21600` | How long a crawl run's seen-URL set and page budget live; after it, re-crawling the same host/time starts fresh. Range `60`–`604800`. |
+| `HOST_BUDGET_TTL_SECONDS` | `86400` | A host gets at most one background crawl per this window. Range `60`–`2592000`. |
+| `MAX_REDIRECT_HOPS` | `5` | Max meta-refresh redirects followed server-side before serving the redirect page as-is. `0` disables following. Range `0`–`50`. |
+| `BLOCKLIST_RELOAD_INTERVAL_MS` | `60000` | How often the blocked-domain list (`${CACHE_DIR}/config.json`) is re-read. Range `1000`–`86400000`. |
+| `OUTBOUND_PROXY_PROBE_TIMEOUT_MS` | `30000` | Timeout for each outbound-proxy health probe (startup and re-probe). Range `1000`–`300000`. |
 | `SNAPSHOT_WINDOW_DAYS` | `30,365,3650,0` | Widening search windows (in days) for finding the closest Wayback snapshot around the requested time. Tried in order; `0` = unbounded. CSV of non-negative integers. |
 | `ALLOW_LATER_FALLBACK` | `false` | Bidirectional ("closest snapshot in either direction") resolution for **direct/top-level URLs** (the URL the user typed). Default `false` = strict at-or-before: a user who asked for a specific time should see the page state at that time, not a drifted later capture. |
 | `ASSET_LATER_FALLBACK` | `true` | Bidirectional resolution for **asset URLs** (images, CSS, JS, fonts, media — classified by file extension). Default `true` because asset captures rarely align with the page's exact requested timestamp; strict at-or-before would 404 sub-resources that exist a few hours/days later. Mirrors web.archive.org's own sub-resource behavior. |

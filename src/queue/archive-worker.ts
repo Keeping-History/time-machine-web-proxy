@@ -1,5 +1,11 @@
 import { promises as fs } from "node:fs";
-import { type ConnectionOptions, type Job, type QueueEvents, Worker } from "bullmq";
+import {
+	type ConnectionOptions,
+	type Job,
+	type QueueEvents,
+	UnrecoverableError,
+	Worker,
+} from "bullmq";
 import type IORedis from "ioredis";
 import type pino from "pino";
 import type { ResolvedResult } from "../clients/wayback-direct-client";
@@ -30,6 +36,34 @@ export interface StartArchiveWorkersOpts {
 	crawlMaxDepth: number;
 	/** Max HTML pages to recurse into per crawl run (caps archive.org load). */
 	crawlMaxPages: number;
+	/** Lock duration for a domain-crawl seed job, ms (CRAWL_LOCK_DURATION_MS). */
+	crawlLockDurationMs: number;
+	/** Lifetime of a crawl run's Redis seen-set / page budget, seconds; a later
+	 *  re-crawl of the same (host, time) starts fresh (CRAWL_RUN_TTL_SECONDS). */
+	crawlRunTtlSeconds: number;
+	/** How the exact worker reacts to Wayback 429s; see RateLimitSettings. */
+	rateLimit: RateLimitSettings;
+}
+
+/**
+ * On a 429 from the direct fetch path the whole exact queue pauses: Wayback is
+ * refusing this server, not one URL, so every queued job would hit the same
+ * wall. The pause starts at `pauseBaseMs` and doubles with each consecutive 429
+ * up to `pauseMaxMs`; any non-429 outcome resets it. (A fixed 1-minute pause
+ * re-probed a blocked Wayback ~120 times an hour and kept the block in place.)
+ *
+ * `Worker.RateLimitError` sends a job back to wait WITHOUT consuming an attempt
+ * (BullMQ only increments `attemptsStarted`), so the job's `attempts` option
+ * never ends a 429 loop. A job started `maxStarts` times while rate-limited is
+ * failed for good instead.
+ *
+ * Values come from Config (WAYBACK_429_PAUSE_BASE_MS, WAYBACK_429_PAUSE_MAX_MS,
+ * WAYBACK_429_MAX_STARTS).
+ */
+export interface RateLimitSettings {
+	pauseBaseMs: number;
+	pauseMaxMs: number;
+	maxStarts: number;
 }
 
 export interface ArchiveWorkers {
@@ -37,15 +71,14 @@ export interface ArchiveWorkers {
 	crawl: Worker;
 }
 
-const CRAWL_LOCK_DURATION_MS = 120_000;
-// A crawl run's Redis seen-set / page-budget keys expire after this long so a
-// later re-crawl of the same (host, time) starts fresh.
-const CRAWL_RUN_TTL_S = 6 * 60 * 60;
-// On a 429 from the direct fetch path we throttle the worker for one minute
-// before requeuing. Matches the Wayback cooldown documented in the original
-// downloader plan.
-const RATE_LIMIT_PAUSE_MS = 60_000;
-const RATE_LIMIT_RE = /429|rate.?limit/i;
+/**
+ * Thrown when Wayback answered 429. The rate-limit guard classifies errors by
+ * this type only — never by message text, which embeds the requested URL: a
+ * URL like `/page429` failing for an unrelated reason must not pause the queue.
+ */
+export class WaybackRateLimitedError extends Error {
+	override name = "WaybackRateLimitedError";
+}
 
 async function emitProgress(
 	job: Job,
@@ -82,25 +115,71 @@ async function emitProgress(
  */
 function failOnFallback(result: ResolvedResult, url: string, ts: string): never {
 	const reason = result.reason ?? "unknown";
-	throw new Error(`direct fetch fallback for ${url} @ ${ts}: ${reason}`);
+	const message = `direct fetch fallback for ${url} @ ${ts}: ${reason}`;
+	if (reason === "http-429") throw new WaybackRateLimitedError(message);
+	throw new Error(message);
+}
+
+/** Pause before the next try after `consecutive` 429s in a row (1-based). */
+export function rateLimitPauseMs(
+	consecutive: number,
+	{ pauseBaseMs, pauseMaxMs }: Pick<RateLimitSettings, "pauseBaseMs" | "pauseMaxMs">,
+): number {
+	const doublings = Math.max(0, consecutive - 1);
+	return Math.min(pauseMaxMs, pauseBaseMs * 2 ** doublings);
 }
 
 /**
- * Inspect a thrown error and, if its message contains a 429/rate-limit
- * signal, drive the BullMQ rate-limit + re-queue dance. Other errors are
- * re-thrown unchanged so BullMQ's retry policy handles them.
+ * Builds the 429 handler for one worker. It runs `fn` and inspects what it
+ * throws:
+ * - a 429/rate-limit error pauses the queue (escalating, see RateLimitSettings)
+ *   and sends the job back to wait — unless the job has already been started
+ *   `settings.maxStarts` times, in which case `onGiveUp` runs and the job
+ *   fails with an UnrecoverableError (no further retries);
+ * - any other error is re-thrown unchanged for BullMQ's normal retry policy.
+ * The consecutive-429 count is shared by every job on the worker and resets as
+ * soon as `fn` finishes without a 429.
  */
-async function applyRateLimit<T>(worker: Worker, fn: () => Promise<T>): Promise<T> {
-	try {
-		return await fn();
-	} catch (err: unknown) {
-		const msg = err instanceof Error ? err.message : String(err);
-		if (RATE_LIMIT_RE.test(msg)) {
-			await worker.rateLimit(RATE_LIMIT_PAUSE_MS);
+function createRateLimitGuard(
+	getWorker: () => Worker,
+	settings: RateLimitSettings,
+	logger: pino.Logger,
+) {
+	let consecutive429s = 0;
+	return async function applyRateLimit<T>(
+		job: Job,
+		onGiveUp: () => Promise<void>,
+		fn: () => Promise<T>,
+	): Promise<T> {
+		try {
+			const result = await fn();
+			consecutive429s = 0;
+			return result;
+		} catch (err: unknown) {
+			if (!(err instanceof WaybackRateLimitedError)) {
+				consecutive429s = 0;
+				throw err;
+			}
+			const msg = err.message;
+			consecutive429s += 1;
+			const started = job.attemptsStarted ?? 0;
+			if (started >= settings.maxStarts) {
+				logger.warn(
+					{ jobId: job.id, attemptsStarted: started, consecutive429s },
+					"[worker:archive-exact] rate-limited too many times — giving up on job",
+				);
+				await onGiveUp();
+				throw new UnrecoverableError(`rate-limited by Wayback after ${started} tries: ${msg}`);
+			}
+			const pauseMs = rateLimitPauseMs(consecutive429s, settings);
+			logger.warn(
+				{ jobId: job.id, attemptsStarted: started, consecutive429s, pauseMs },
+				"[worker:archive-exact] rate-limited — pausing queue",
+			);
+			await getWorker().rateLimit(pauseMs);
 			throw Worker.RateLimitError();
 		}
-		throw err;
-	}
+	};
 }
 
 export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorkers {
@@ -116,6 +195,9 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 		redis,
 		crawlMaxDepth,
 		crawlMaxPages,
+		crawlLockDurationMs,
+		crawlRunTtlSeconds,
+		rateLimit,
 	} = opts;
 
 	const limiter = { max: workerRateLimitPerSec, duration: 1000 };
@@ -134,7 +216,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 		if (!redis) return;
 		const countKey = `${bullmqPrefix}-crawl:count:${meta.rootHost}:${meta.rootTime}`;
 		const pageCount = await redis.incr(countKey);
-		if (pageCount === 1) await redis.expire(countKey, CRAWL_RUN_TTL_S);
+		if (pageCount === 1) await redis.expire(countKey, crawlRunTtlSeconds);
 		if (pageCount > crawlMaxPages) {
 			if (pageCount === crawlMaxPages + 1)
 				logger.info(
@@ -158,7 +240,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 				enqueued += 1;
 			}
 		}
-		if (enqueued > 0) await redis.expire(seenKey, CRAWL_RUN_TTL_S);
+		if (enqueued > 0) await redis.expire(seenKey, crawlRunTtlSeconds);
 		logger.info(
 			{ pageUrl, depth: meta.depth, found: links.length, enqueued, pageCount },
 			"[worker:crawl] recursed",
@@ -168,6 +250,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 	// `let exact!: Worker` lets the processor closure reference the worker
 	// itself for `worker.rateLimit(...)`. Same pattern for crawl below.
 	let exact!: Worker;
+	const applyRateLimit = createRateLimitGuard(() => exact, rateLimit, logger);
 	exact = new Worker(
 		QUEUE_EXACT,
 		async (job) => {
@@ -193,7 +276,11 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 				// the `id_` path was healthy.
 				let resolvedTime: string | undefined;
 				let notFound = false;
-				await applyRateLimit(exact, async () => {
+				// Shared by the last-attempt path below and a rate-limit give-up: a
+				// short-lived (1h) sentinel makes the next request for this URL
+				// fast-fail via cache.lookup instead of queueing another job.
+				const writeTentativeSentinel = () => cache.writeTentativeNotFoundSentinel(time, url);
+				await applyRateLimit(job, writeTentativeSentinel, async () => {
 					const result = await directClient.fetchAtRequestedTime(url, time);
 					if (result.outcome === "ok") {
 						if (!result.body) {
@@ -224,7 +311,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 					// request fast-fails via cache.lookup instead of re-queuing the
 					// full BullMQ retry chain while CDX is down.
 					if (job.attemptsMade >= (job.opts?.attempts ?? 3) - 1) {
-						await cache.writeTentativeNotFoundSentinel(time, url);
+						await writeTentativeSentinel();
 					}
 					failOnFallback(result, url, time);
 				});
@@ -289,7 +376,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 				if (redis) {
 					const seenKey = `${bullmqPrefix}-crawl:seen:${host}:${time}`;
 					await redis.sadd(seenKey, rootUrl);
-					await redis.expire(seenKey, CRAWL_RUN_TTL_S);
+					await redis.expire(seenKey, crawlRunTtlSeconds);
 				}
 				await enqueueExactJob(rootUrl, time, { rootHost: host, rootTime: time, depth: 0 });
 				await emitProgress(job, QUEUE_CRAWL, "download_done", logger, { host, time, filesSeen: 1 });
@@ -305,7 +392,7 @@ export function startArchiveWorkers(opts: StartArchiveWorkersOpts): ArchiveWorke
 			concurrency: 1,
 			limiter,
 			prefix: bullmqPrefix,
-			lockDuration: CRAWL_LOCK_DURATION_MS,
+			lockDuration: crawlLockDurationMs,
 			stalledInterval: 30_000,
 			maxStalledCount: 2,
 		},

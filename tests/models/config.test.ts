@@ -446,3 +446,124 @@ describe("loadConfig() — out-of-range values rejected", () => {
 		});
 	});
 });
+
+// ─── Wayback 429 handling + job retry ─────────────────────────────────────────
+
+describe("loadConfig() — 429 handling, job retry/retention, crawl and housekeeping", () => {
+	const VARS = {
+		WAYBACK_429_PAUSE_BASE_MS: undefined,
+		WAYBACK_429_PAUSE_MAX_MS: undefined,
+		WAYBACK_429_MAX_STARTS: undefined,
+		JOB_ATTEMPTS: undefined,
+		JOB_BACKOFF_DELAY_MS: undefined,
+		JOB_WAIT_TIMEOUT_MS: undefined,
+		TENTATIVE_NOT_FOUND_TTL_MS: undefined,
+		JOB_KEEP_COMPLETED_COUNT: undefined,
+		JOB_KEEP_COMPLETED_AGE_SECONDS: undefined,
+		JOB_KEEP_FAILED_COUNT: undefined,
+		CRAWL_LOCK_DURATION_MS: undefined,
+		CRAWL_RUN_TTL_SECONDS: undefined,
+		HOST_BUDGET_TTL_SECONDS: undefined,
+		MAX_REDIRECT_HOPS: undefined,
+		BLOCKLIST_RELOAD_INTERVAL_MS: undefined,
+		OUTBOUND_PROXY_PROBE_TIMEOUT_MS: undefined,
+	};
+
+	it("defaults match the previously hard-coded values", () => {
+		withEnv(VARS, () => {
+			const c = loadConfig();
+			expect(c.wayback429PauseBaseMs).toBe(60_000);
+			expect(c.wayback429PauseMaxMs).toBe(3_600_000);
+			expect(c.wayback429MaxStarts).toBe(5);
+			expect(c.jobAttempts).toBe(3);
+			expect(c.jobBackoffDelayMs).toBe(2_000);
+			expect(c.jobWaitTimeoutMs).toBe(200_000);
+			expect(c.tentativeNotFoundTtlMs).toBe(3_600_000);
+			expect(c.jobKeepCompletedCount).toBe(100);
+			expect(c.jobKeepCompletedAgeSeconds).toBe(3_600);
+			expect(c.jobKeepFailedCount).toBe(1_000);
+			expect(c.crawlLockDurationMs).toBe(120_000);
+			expect(c.crawlRunTtlSeconds).toBe(21_600);
+			expect(c.hostBudgetTtlSeconds).toBe(86_400);
+			expect(c.maxRedirectHops).toBe(5);
+			expect(c.blocklistReloadIntervalMs).toBe(60_000);
+			expect(c.outboundProxyProbeTimeoutMs).toBe(30_000);
+		});
+	});
+
+	it("reads every value from its env var", () => {
+		withEnv(
+			{
+				WAYBACK_429_PAUSE_BASE_MS: "30000",
+				WAYBACK_429_PAUSE_MAX_MS: "7200000",
+				WAYBACK_429_MAX_STARTS: "10",
+				JOB_ATTEMPTS: "5",
+				JOB_BACKOFF_DELAY_MS: "0",
+				JOB_WAIT_TIMEOUT_MS: "300000",
+				TENTATIVE_NOT_FOUND_TTL_MS: "600000",
+				JOB_KEEP_COMPLETED_COUNT: "10",
+				JOB_KEEP_COMPLETED_AGE_SECONDS: "120",
+				JOB_KEEP_FAILED_COUNT: "0",
+				CRAWL_LOCK_DURATION_MS: "60000",
+				CRAWL_RUN_TTL_SECONDS: "3600",
+				HOST_BUDGET_TTL_SECONDS: "600",
+				MAX_REDIRECT_HOPS: "0",
+				BLOCKLIST_RELOAD_INTERVAL_MS: "5000",
+				OUTBOUND_PROXY_PROBE_TIMEOUT_MS: "10000",
+			},
+			() => {
+				const c = loadConfig();
+				expect(c.wayback429PauseBaseMs).toBe(30_000);
+				expect(c.wayback429PauseMaxMs).toBe(7_200_000);
+				expect(c.wayback429MaxStarts).toBe(10);
+				expect(c.jobAttempts).toBe(5);
+				expect(c.jobBackoffDelayMs).toBe(0);
+				expect(c.jobWaitTimeoutMs).toBe(300_000);
+				expect(c.tentativeNotFoundTtlMs).toBe(600_000);
+				expect(c.jobKeepCompletedCount).toBe(10);
+				expect(c.jobKeepCompletedAgeSeconds).toBe(120);
+				expect(c.jobKeepFailedCount).toBe(0);
+				expect(c.crawlLockDurationMs).toBe(60_000);
+				expect(c.crawlRunTtlSeconds).toBe(3_600);
+				expect(c.hostBudgetTtlSeconds).toBe(600);
+				expect(c.maxRedirectHops).toBe(0);
+				expect(c.blocklistReloadIntervalMs).toBe(5_000);
+				expect(c.outboundProxyProbeTimeoutMs).toBe(10_000);
+			},
+		);
+	});
+
+	it.each([
+		["WAYBACK_429_PAUSE_BASE_MS", "999"],
+		["WAYBACK_429_PAUSE_MAX_MS", "86400001"],
+		["WAYBACK_429_MAX_STARTS", "0"],
+		["JOB_ATTEMPTS", "21"],
+		["JOB_BACKOFF_DELAY_MS", "-1"],
+		["JOB_WAIT_TIMEOUT_MS", "abc"],
+		["TENTATIVE_NOT_FOUND_TTL_MS", "59999"],
+		["JOB_KEEP_COMPLETED_COUNT", "0"],
+		["JOB_KEEP_COMPLETED_AGE_SECONDS", "59"],
+		["JOB_KEEP_FAILED_COUNT", "-1"],
+		["CRAWL_LOCK_DURATION_MS", "9999"],
+		["CRAWL_RUN_TTL_SECONDS", "604801"],
+		["HOST_BUDGET_TTL_SECONDS", "59"],
+		["MAX_REDIRECT_HOPS", "51"],
+		["BLOCKLIST_RELOAD_INTERVAL_MS", "999"],
+		["OUTBOUND_PROXY_PROBE_TIMEOUT_MS", "300001"],
+	])("%s=%s is rejected", (name, value) => {
+		withEnv({ ...VARS, [name]: value }, () => {
+			expect(() => loadConfig()).toThrow(new RegExp(name));
+		});
+	});
+
+	it("rejects a pause ceiling below the pause base", () => {
+		withEnv(
+			{ ...VARS, WAYBACK_429_PAUSE_BASE_MS: "120000", WAYBACK_429_PAUSE_MAX_MS: "60000" },
+			() => {
+				expect(() => loadConfig()).toThrow(
+					/WAYBACK_429_PAUSE_MAX_MS .* must be >= WAYBACK_429_PAUSE_BASE_MS/,
+				);
+			},
+		);
+	});
+});

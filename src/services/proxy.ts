@@ -17,8 +17,6 @@ import type { Config } from "../models/config";
 import type { ProxyResult } from "../models/proxy";
 import type { CacheService } from "./cache";
 
-const HOST_BUDGET_TTL_S = 86_400;
-
 interface StatusError extends Error {
 	status: number;
 }
@@ -63,6 +61,7 @@ export class ProxyService {
 			| "proxyBase"
 			| "prewarmEnabled"
 			| "prewarmMaxAssetsPerPage"
+			| "hostBudgetTtlSeconds"
 		>,
 		private readonly redis: IORedis | null = null,
 		private readonly directClient: DirectClient | null = null,
@@ -356,7 +355,7 @@ export class ProxyService {
 				// bull-board's "<prefix>:*" queue-discovery scan doesn't surface this
 				// as a phantom queue.
 				const key = `${this.config.bullmqPrefix}-budget:crawl:${host}`;
-				const setRes = await this.redis.set(key, "1", "EX", HOST_BUDGET_TTL_S, "NX");
+				const setRes = await this.redis.set(key, "1", "EX", this.config.hostBudgetTtlSeconds, "NX");
 				if (setRes !== "OK") {
 					this.logger.debug({ host }, "[crawl-skip] budget already consumed");
 					return;

@@ -66,6 +66,26 @@ export function loadConfig(): Config {
 	const proxyBase = process.env.PROXY_BASE_URL ?? `http://${hostname}:${port}`;
 	const proxyBaseHostname = new URL(proxyBase).hostname;
 
+	const wayback429PauseBaseMs = parseIntInRange(
+		process.env.WAYBACK_429_PAUSE_BASE_MS,
+		"WAYBACK_429_PAUSE_BASE_MS",
+		60_000,
+		1_000,
+		3_600_000,
+	);
+	const wayback429PauseMaxMs = parseIntInRange(
+		process.env.WAYBACK_429_PAUSE_MAX_MS,
+		"WAYBACK_429_PAUSE_MAX_MS",
+		3_600_000,
+		1_000,
+		86_400_000,
+	);
+	if (wayback429PauseMaxMs < wayback429PauseBaseMs) {
+		throw new Error(
+			`WAYBACK_429_PAUSE_MAX_MS (${wayback429PauseMaxMs}) must be >= WAYBACK_429_PAUSE_BASE_MS (${wayback429PauseBaseMs})`,
+		);
+	}
+
 	return {
 		port,
 		hostname,
@@ -177,6 +197,100 @@ export function loadConfig(): Config {
 			600_000,
 			1_000,
 			3_600_000,
+		),
+
+		// Wayback 429 handling (archive-exact worker)
+		wayback429PauseBaseMs,
+		wayback429PauseMaxMs,
+		wayback429MaxStarts: parseIntInRange(
+			process.env.WAYBACK_429_MAX_STARTS,
+			"WAYBACK_429_MAX_STARTS",
+			5,
+			1,
+			1_000,
+		),
+
+		// BullMQ job retry (non-429 failures)
+		jobAttempts: parseIntInRange(process.env.JOB_ATTEMPTS, "JOB_ATTEMPTS", 3, 1, 20),
+		jobBackoffDelayMs: parseIntInRange(
+			process.env.JOB_BACKOFF_DELAY_MS,
+			"JOB_BACKOFF_DELAY_MS",
+			2_000,
+			0,
+			600_000,
+		),
+		jobWaitTimeoutMs: parseIntInRange(
+			process.env.JOB_WAIT_TIMEOUT_MS,
+			"JOB_WAIT_TIMEOUT_MS",
+			200_000,
+			1_000,
+			3_600_000,
+		),
+		tentativeNotFoundTtlMs: parseIntInRange(
+			process.env.TENTATIVE_NOT_FOUND_TTL_MS,
+			"TENTATIVE_NOT_FOUND_TTL_MS",
+			3_600_000,
+			60_000,
+			604_800_000,
+		),
+		jobKeepCompletedCount: parseIntInRange(
+			process.env.JOB_KEEP_COMPLETED_COUNT,
+			"JOB_KEEP_COMPLETED_COUNT",
+			100,
+			1,
+			100_000,
+		),
+		jobKeepCompletedAgeSeconds: parseIntInRange(
+			process.env.JOB_KEEP_COMPLETED_AGE_SECONDS,
+			"JOB_KEEP_COMPLETED_AGE_SECONDS",
+			3_600,
+			60,
+			604_800,
+		),
+		jobKeepFailedCount: parseIntInRange(
+			process.env.JOB_KEEP_FAILED_COUNT,
+			"JOB_KEEP_FAILED_COUNT",
+			1_000,
+			0,
+			1_000_000,
+		),
+
+		// Crawl / redirect / housekeeping
+		crawlLockDurationMs: parseIntInRange(
+			process.env.CRAWL_LOCK_DURATION_MS,
+			"CRAWL_LOCK_DURATION_MS",
+			120_000,
+			10_000,
+			3_600_000,
+		),
+		crawlRunTtlSeconds: parseIntInRange(
+			process.env.CRAWL_RUN_TTL_SECONDS,
+			"CRAWL_RUN_TTL_SECONDS",
+			21_600,
+			60,
+			604_800,
+		),
+		hostBudgetTtlSeconds: parseIntInRange(
+			process.env.HOST_BUDGET_TTL_SECONDS,
+			"HOST_BUDGET_TTL_SECONDS",
+			86_400,
+			60,
+			2_592_000,
+		),
+		maxRedirectHops: parseIntInRange(process.env.MAX_REDIRECT_HOPS, "MAX_REDIRECT_HOPS", 5, 0, 50),
+		blocklistReloadIntervalMs: parseIntInRange(
+			process.env.BLOCKLIST_RELOAD_INTERVAL_MS,
+			"BLOCKLIST_RELOAD_INTERVAL_MS",
+			60_000,
+			1_000,
+			86_400_000,
+		),
+		outboundProxyProbeTimeoutMs: parseIntInRange(
+			process.env.OUTBOUND_PROXY_PROBE_TIMEOUT_MS,
+			"OUTBOUND_PROXY_PROBE_TIMEOUT_MS",
+			30_000,
+			1_000,
+			300_000,
 		),
 
 		// Prewarm knobs

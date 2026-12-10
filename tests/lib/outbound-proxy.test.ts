@@ -73,6 +73,7 @@ function makeConfig(overrides: Partial<ProxyConfig> = {}): ProxyConfig {
 		directFetchPoolKeepaliveMs: 30_000,
 		directFetchPoolMaxConcurrentStreams: 10,
 		directFetchHttp2Enabled: true,
+		outboundProxyProbeTimeoutMs: 30_000,
 		...overrides,
 	};
 }
@@ -160,6 +161,21 @@ describe("installOutboundProxy", () => {
 					expect.objectContaining({ __isProxyAgent: proxyAgentInstanceMarker }),
 				);
 			}
+		});
+
+		it("applies outboundProxyProbeTimeoutMs to the probe's headers and body", async () => {
+			const { logger } = makeLogger();
+			await installOutboundProxy(
+				makeConfig({
+					outboundProxyUrls: ["http://a.example.com:31280"],
+					outboundProxyProbeTimeoutMs: 4_321,
+				}),
+				logger,
+			);
+			expect(requestMock).toHaveBeenCalledWith(
+				PROBE_URL,
+				expect.objectContaining({ headersTimeout: 4_321, bodyTimeout: 4_321 }),
+			);
 		});
 
 		it("installs when all probes succeed", async () => {
@@ -446,6 +462,7 @@ describe("RotatingProxyDispatcher", () => {
 			() =>
 				new RotatingProxyDispatcher([], "sequential", {
 					baseCooldownMs: 1000,
+					probeTimeoutMs: 30_000,
 					logger: silentLogger(),
 				}),
 		).toThrow(/at least one agent/);
@@ -456,6 +473,7 @@ describe("RotatingProxyDispatcher", () => {
 		// biome-ignore lint/suspicious/noExplicitAny: test stubs satisfy Dispatcher shape
 		const d = new RotatingProxyDispatcher(built as any, "sequential", {
 			baseCooldownMs: 1000,
+			probeTimeoutMs: 30_000,
 			logger: silentLogger(),
 		});
 		const status = d.getStatus();
@@ -473,6 +491,7 @@ describe("RotatingProxyDispatcher", () => {
 		// biome-ignore lint/suspicious/noExplicitAny: test stubs satisfy Dispatcher shape
 		const d = new RotatingProxyDispatcher(built as any, "sequential", {
 			baseCooldownMs: 60_000,
+			probeTimeoutMs: 30_000,
 			logger: silentLogger(),
 		});
 		d.markFailedExternally("proxy0.example.com:31280", "test");
@@ -497,6 +516,7 @@ describe("RotatingProxyDispatcher", () => {
 		// biome-ignore lint/suspicious/noExplicitAny: test stubs satisfy Dispatcher shape
 		const d = new RotatingProxyDispatcher(built as any, "sequential", {
 			baseCooldownMs: 1000,
+			probeTimeoutMs: 30_000,
 			logger: silentLogger(),
 		});
 		// biome-ignore lint/suspicious/noExplicitAny: dispatch opts/handler stubs
@@ -512,6 +532,7 @@ describe("RotatingProxyDispatcher", () => {
 		// biome-ignore lint/suspicious/noExplicitAny: test stubs satisfy Dispatcher shape
 		const d = new RotatingProxyDispatcher(built as any, "random", {
 			baseCooldownMs: 1000,
+			probeTimeoutMs: 30_000,
 			logger: silentLogger(),
 		});
 		// biome-ignore lint/suspicious/noExplicitAny: dispatch opts/handler stubs
@@ -526,6 +547,7 @@ describe("RotatingProxyDispatcher", () => {
 		// biome-ignore lint/suspicious/noExplicitAny: test stubs satisfy Dispatcher shape
 		await new RotatingProxyDispatcher(built as any, "sequential", {
 			baseCooldownMs: 1000,
+			probeTimeoutMs: 30_000,
 			logger: silentLogger(),
 		}).close();
 		for (const b of built) expect(b.agent.close).toHaveBeenCalledTimes(1);
@@ -536,6 +558,7 @@ describe("RotatingProxyDispatcher", () => {
 		// biome-ignore lint/suspicious/noExplicitAny: test stubs satisfy Dispatcher shape
 		await new RotatingProxyDispatcher(built as any, "sequential", {
 			baseCooldownMs: 1000,
+			probeTimeoutMs: 30_000,
 			logger: silentLogger(),
 		}).destroy();
 		for (const b of built) expect(b.agent.destroy).toHaveBeenCalledTimes(1);
@@ -555,6 +578,7 @@ describe("RotatingProxyDispatcher", () => {
 			// biome-ignore lint/suspicious/noExplicitAny: test stubs satisfy Dispatcher shape
 			const d = new RotatingProxyDispatcher(built as any, "sequential", {
 				baseCooldownMs,
+				probeTimeoutMs: 30_000,
 				logger,
 			});
 			return { built, d, logger };
@@ -810,6 +834,7 @@ type _AssertProxyConfigShape =
 		| "directFetchPoolKeepaliveMs"
 		| "directFetchPoolMaxConcurrentStreams"
 		| "directFetchHttp2Enabled"
+		| "outboundProxyProbeTimeoutMs"
 	>
 		? true
 		: never;
